@@ -2,9 +2,10 @@
 """
 hdd_recover.py  -  hard drive and memory card recovery toolkit (single file, no dependencies)
 
-Easiest way: run it with no command (or double-click "Start Recovery (Windows).bat")
-and answer the questions:
+Easiest way: download the app for Windows, macOS or Linux from the Releases page,
+or run this file with no command. Both open a window that walks you through it:
   python hdd_recover.py
+(Text-only guided mode without a window: python hdd_recover.py wizard)
 
 Stages, for those who prefer commands
   image    Clone a failing drive to an image file. Reads good areas first,
@@ -48,7 +49,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.1"
+VERSION = "1.2"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -109,6 +110,29 @@ def safe_name(name):
     return name
 
 
+# Set when this process runs as the worker behind the graphical interface
+RUN = {"status": None, "stop": None, "owner": None, "outputs": [], "stopped": False, "select": None}
+
+
+def write_status(**kw):
+    if not RUN["status"]:
+        return
+    import json
+    tmp = RUN["status"] + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(kw, f)
+        os.replace(tmp, RUN["status"])
+    except OSError:
+        pass
+
+
+def check_stop():
+    if RUN["stop"] and os.path.exists(RUN["stop"]):
+        RUN["stopped"] = True
+        raise KeyboardInterrupt
+
+
 class Progress:
     def __init__(self, label, total):
         self.label, self.total = label, max(1, total)
@@ -120,10 +144,15 @@ class Progress:
         if not force and now - self.last < 0.5:
             return
         self.last = now
+        check_stop()
         pct = 100.0 * done / self.total
         el = now - self.t0
         rate = done / el if el > 0 else 0
         eta = (self.total - done) / rate if rate > 0 else 0
+        if RUN["status"]:
+            write_status(label=self.label.strip(), pct=pct, done=done, total=self.total, rate=rate,
+                         eta=eta, extra=extra)
+            return
         line = "\r%s %5.1f%%  %s/%s  %s/s  ETA %s  %s" % (
             self.label, pct, human(done), human(self.total), human(rate),
             time.strftime("%H:%M:%S", time.gmtime(min(eta, 359999))), extra)
@@ -131,8 +160,26 @@ class Progress:
         sys.stdout.flush()
 
     def done(self):
+        if RUN["status"]:
+            return
         sys.stdout.write("\n")
         sys.stdout.flush()
+
+
+def give_back(path):
+    """When the worker runs as root for a normal user, hand recovered files back to that user."""
+    if not RUN["owner"] or IS_WIN or not os.path.exists(path):
+        return
+    uid, gid = RUN["owner"]
+    paths = [path]
+    if os.path.isdir(path):
+        for root, dirs, files in os.walk(path):
+            paths.extend(os.path.join(root, n) for n in dirs + files)
+    for p in paths:
+        try:
+            os.chown(p, uid, gid)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -393,6 +440,7 @@ def cmd_image(a):
     if os.path.abspath(a.source) == os.path.abspath(a.dest):
         sys.exit("Source and destination are the same.")
     map_path = a.map or (a.dest + ".map")
+    RUN["outputs"] += [a.dest, map_path]
     rmap = RescueMap.load(map_path, size) if os.path.exists(map_path) else RescueMap(size)
     if os.path.exists(map_path):
         print("Resuming from %s (%s already rescued)" % (map_path, human(rmap.total("+"))))
@@ -503,6 +551,7 @@ def cmd_image(a):
             rmap.cur_pass = 4 + r
             scrape_pass("Retry %d/%d   " % (r + 1, a.retries), "-", tries=1)
     except KeyboardInterrupt:
+        RUN["stopped"] = True
         print("\nStopped. Progress saved; run the same command to resume.")
     finally:
         checkpoint(force=True)
@@ -1622,6 +1671,11 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
     for cid, no in content.items():
         if cid not in used_content:
             todo.append((None, no, None, cid))
+    if RUN["select"] is not None:
+        sel = RUN["select"]
+        unnamed = {k.split("/", 1)[1].rsplit(".", 1)[0] for k in sel if k.startswith("_files_not_in_database/")}
+        todo = [t for t in todo if ("/".join(t[0]) in sel) if t[0] is not None] + \
+               [t for t in todo if t[0] is None and safe_name(t[3]) in unnamed]
     if exts is not None or a.contains:
         keep = []
         for comps, no, r, cid in todo:
@@ -1680,6 +1734,8 @@ def recover_ext(src, fs, outdir, vi, a, exts):
         if exts is not None and os.path.splitext(comps[-1])[1].lower().lstrip(".") not in exts:
             continue
         if a.contains and a.contains.lower() not in "/".join(comps).lower():
+            continue
+        if not selected("/".join(comps)):
             continue
         ino = fs.inode(no)
         if ino is not None and ino.is_file:
@@ -2092,6 +2148,8 @@ def recover_fat(src, fs, outdir, vi, a, exts):
             continue
         if a.min_size and ff.size < a.min_size:
             continue
+        if not selected("/".join(["Deleted" if ff.deleted else "Existing"] + ff.comps)):
+            continue
         todo.append(ff)
     total = sum(f.size for f in todo)
     print("  %d existing files, %d deleted files found; %d selected (%s)" % (n_live, n_del, len(todo), human(total)))
@@ -2122,6 +2180,11 @@ EXT_GROUPS = {
 }
 
 
+def selected(key):
+    sel = RUN["select"]
+    return sel is None or key in sel
+
+
 def parse_exts(text):
     """'photos,pdf' -> set of extensions. Groups: photos, videos, music, documents, archives, email."""
     if not text:
@@ -2136,6 +2199,10 @@ def parse_exts(text):
 def cmd_recover(a):
     src = open_source(a.image, a.map)
     os.makedirs(long_path(a.outdir), exist_ok=True)
+    RUN["outputs"].append(a.outdir)
+    if getattr(a, "select", None):
+        with open(a.select, encoding="utf-8") as f:
+            RUN["select"] = {line.rstrip("\n") for line in f if line.strip()}
     if a.offset is not None:
         bs = src.read(a.boot_at if a.boot_at is not None else a.offset, 512)
         kind = ("NTFS" if ntfs_boot_ok(bs) else "exFAT" if bs[3:11] == b"EXFAT   "
@@ -2174,8 +2241,8 @@ def cmd_recover(a):
                 vols.append(v)
                 print("  found NTFS volume at offset %d (%s)" % (v["start"], human(v["size"])))
         if not vols:
-            sys.exit("No readable NTFS, FAT, exFAT or ext4 volume found. "
-                     "Run 'scan --deep' for lost NTFS volumes, or use 'carve'.")
+            print("No readable NTFS, FAT, exFAT or ext4 volume found. Use 'carve' (deep scan) to find files by content.")
+            sys.exit(3)
     exts = parse_exts(a.ext)
     grand = {"files": 0, "bytes": 0, "failed": 0}
     for vi, v in enumerate(vols, 1):
@@ -2233,6 +2300,8 @@ def cmd_recover(a):
                 continue
             full = "/".join(comps + [name])
             if a.contains and a.contains.lower() not in full.lower():
+                continue
+            if not selected(("Deleted/" if deleted else "Existing/") + full):
                 continue
             chosen.append((r, comps, name, deleted))
         print("  %d existing files, %d deleted files found; %d selected (%s)" % (
@@ -2741,6 +2810,7 @@ def cmd_carve(a):
     end = min(a.end or src.size, src.size)
     blk = 32 * MiB
     os.makedirs(long_path(a.outdir), exist_ok=True)
+    RUN["outputs"].append(a.outdir)
     report = open(long_path(os.path.join(a.outdir, "carve_report.csv")), "w", newline="", encoding="utf-8")
     w = csv.writer(report)
     w.writerow(["File", "Type", "Offset", "Size", "Condition"])
@@ -2793,6 +2863,7 @@ def cmd_carve(a):
             pos += blk
             prog.show(min(pos, end) - start, "%d files" % sum(counts.values()))
     except KeyboardInterrupt:
+        RUN["stopped"] = True
         print("\nStopped at offset %d. Resume with --start %d" % (pos, pos))
     finally:
         report.close()
@@ -2828,7 +2899,8 @@ def list_disks():
         if IS_WIN:
             r = subprocess.run(["powershell", "-NoProfile", "-Command",
                                 "Get-PhysicalDisk | Select-Object DeviceId,FriendlyName,Size,BusType,MediaType,"
-                                "HealthStatus | ConvertTo-Json"], capture_output=True, text=True, timeout=60)
+                                "HealthStatus | ConvertTo-Json"], capture_output=True, text=True, timeout=60,
+                               creationflags=0x08000000)
             data = json.loads(r.stdout or "[]")
             if isinstance(data, dict):
                 data = [data]
@@ -2840,15 +2912,25 @@ def list_disks():
                             int(d.get("Size") or 0)))
         elif sys.platform == "darwin":
             r = subprocess.run(["diskutil", "list"], capture_output=True, text=True, timeout=60)
+            units = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12}
+            cur = None
             for line in r.stdout.splitlines():
                 m = re.match(r"^(/dev/disk\d+)\s+\((.*)\):", line)
                 if m:
-                    out.append((m.group(1).replace("/dev/disk", "/dev/rdisk"), m.group(2), 0))
+                    cur = [m.group(1).replace("/dev/disk", "/dev/rdisk"), m.group(2), 0]
+                    out.append(cur)
+                    continue
+                m = re.match(r"^\s+0:\s+(.*?)\s+\*?([\d.]+)\s+(B|KB|MB|GB|TB)\s+disk\d+\s*$", line)
+                if m and cur is not None and not cur[2]:
+                    cur[1] = "%s, %s" % (cur[1], m.group(1).strip())
+                    cur[2] = int(float(m.group(2)) * units[m.group(3)])
+            out = [tuple(x) for x in out if "synthesized" not in x[1] and "disk image" not in x[1]]
         else:
             r = subprocess.run(["lsblk", "-J", "-b", "-d", "-o", "NAME,SIZE,MODEL,TRAN,TYPE"],
                                capture_output=True, text=True, timeout=60)
             for d in json.loads(r.stdout or "{}").get("blockdevices", []):
-                if d.get("type") == "disk":
+                if d.get("type") == "disk" and int(d.get("size") or 0) > 0 and \
+                        not d["name"].startswith(("zram", "loop", "ram")):
                     out.append(("/dev/" + d["name"], "%s  (%s)" % ((d.get("model") or "").strip(), d.get("tran")),
                                 int(d.get("size") or 0)))
     except Exception as e:
@@ -2977,8 +3059,7 @@ def cmd_wizard(a):
     try:
         cmd_recover(_ns(image=work, outdir=dest, ext=ext, list_only=(mode == "3")))
         found = True
-    except SystemExit as e:
-        print(e)
+    except SystemExit:
         found = False
     if not found or ask("\n Also run a deep signature scan for files without names? "
                         "(slow, finds photos/videos/documents when the file system is badly damaged) (y/n)",
@@ -2988,6 +3069,551 @@ def cmd_wizard(a):
         cmd_carve(argparse.Namespace(image=work, outdir=os.path.join(dest, "Carved"), map=None,
                                      types=None, unallocated_only=found, align=512, start=0, end=0))
     print("\n Finished. Open the report CSV files in %s to see every file and its condition." % dest)
+
+
+# --------------------------------------------------------------------------
+# graphical interface (tkinter ships with Python on Windows, macOS and Linux)
+# --------------------------------------------------------------------------
+
+def gui_available():
+    import importlib.util
+    if importlib.util.find_spec("tkinter") is None:
+        return False
+    if not IS_WIN and sys.platform != "darwin" and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return False
+    return True
+
+
+def worker_command(args):
+    """Command that runs this tool with args, for both the .py file and packaged builds."""
+    if getattr(sys, "frozen", False):
+        return [sys.executable] + args
+    return [sys.executable, os.path.abspath(__file__)] + args
+
+
+def open_in_file_manager(path):
+    try:
+        if IS_WIN:
+            os.startfile(path)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", path])
+        else:
+            subprocess.Popen(["xdg-open", path])
+    except Exception:
+        pass
+
+
+class Job:
+    """One run of this tool in the background, with administrator rights when it reads a drive."""
+
+    def __init__(self, args, needs_admin, on_exit):
+        import tempfile
+        import threading
+        self.dir = tempfile.mkdtemp(prefix="hdd_recover_")
+        self.status = os.path.join(self.dir, "status.json")
+        self.stopf = os.path.join(self.dir, "stop")
+        self.log = os.path.join(self.dir, "log.txt")
+        open(self.log, "w").close()
+        extra = ["--status", self.status, "--stop-file", self.stopf, "--log", self.log]
+        if not IS_WIN and hasattr(os, "getuid") and os.getuid() != 0:
+            extra += ["--owner", "%d:%d" % (os.getuid(), os.getgid())]
+        self.cmd = worker_command(extra + args)
+        self.needs_admin, self.on_exit = needs_admin, on_exit
+        self.returncode = None
+        self.log_pos = 0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _note(self, text):
+        with open(self.log, "a", encoding="utf-8") as f:
+            f.write(text + "\n")
+
+    def _run(self):
+        import shlex
+        import shutil
+        quiet = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            if IS_WIN or is_admin() or not self.needs_admin:
+                kw = {"creationflags": 0x08000000} if IS_WIN else {}       # no console window
+                self.returncode = subprocess.call(self.cmd, **dict(quiet, **kw))
+            elif sys.platform == "darwin":
+                sh = " ".join(shlex.quote(c) for c in self.cmd)
+                script = 'do shell script "%s" with administrator privileges' % (
+                    sh.replace("\\", "\\\\").replace('"', '\\"'))
+                self.returncode = subprocess.call(["osascript", "-e", script], **quiet)
+                if self.returncode and not os.path.exists(self.status):
+                    self._note("Administrator permission was not given.")
+                    self.returncode = 126
+            elif shutil.which("pkexec"):
+                self.returncode = subprocess.call(["pkexec"] + self.cmd, **quiet)
+                if self.returncode in (126, 127) and not os.path.exists(self.status):
+                    self._note("Administrator permission was not given.")
+            else:
+                self._note("Reading a whole drive needs administrator rights. Start this program with sudo.")
+                self.returncode = 126
+        except Exception as e:
+            self._note("Could not start: %s" % e)
+            self.returncode = 1
+        self.on_exit(self.returncode)
+
+    def stop(self):
+        open(self.stopf, "w").close()
+
+    def read_status(self):
+        import json
+        try:
+            with open(self.status) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return None
+
+    def new_log(self):
+        try:
+            with open(self.log, encoding="utf-8", errors="replace") as f:
+                f.seek(self.log_pos)
+                text = f.read()
+                self.log_pos = f.tell()
+            return text
+        except OSError:
+            return ""
+
+
+def read_reports(outdir):
+    """Rows from every report the recover command wrote: (key, path, size, modified, condition, ok)."""
+    rows = []
+    try:
+        names = sorted(n for n in os.listdir(outdir) if n.endswith("_report.csv") and n != "carve_report.csv")
+    except OSError:
+        return rows
+    for n in names:
+        with open(os.path.join(outdir, n), encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                path = r.get("Path", "")
+                key = (r["State"] + "/" + path) if r.get("State") else path
+                cond = r.get("Condition", "")
+                try:
+                    size = int(r.get("Size") or 0)
+                except ValueError:
+                    size = 0
+                rows.append((key, path if not r.get("State") else r["State"] + "/" + path, size,
+                             r.get("Modified", ""), cond, "missing" not in cond))
+    return rows
+
+
+def run_gui():
+    import tkinter as tk
+    from tkinter import ttk, filedialog, messagebox
+
+    if IS_WIN and not is_admin():
+        import ctypes
+        args = worker_command(["gui"])
+        params = subprocess.list2cmdline(args[1:])
+        if ctypes.windll.shell32.ShellExecuteW(None, "runas", args[0], params, None, 1) > 32:
+            return          # the elevated copy takes over
+    root = tk.Tk()
+    App(root, tk, ttk, filedialog, messagebox)
+    root.mainloop()
+
+
+class App:
+    TYPES = [("All files", None), ("Photos", "photos"), ("Videos", "videos"), ("Documents", "documents"),
+             ("Music", "music"), ("Archives", "archives"), ("Email", "email")]
+
+    def __init__(self, root, tk, ttk, filedialog, messagebox):
+        self.root, self.tk, self.ttk = root, tk, ttk
+        self.fd, self.mb = filedialog, messagebox
+        root.title("HDD Recover %s" % VERSION)
+        root.minsize(780, 560)
+        style = ttk.Style()
+        if not IS_WIN and sys.platform != "darwin" and "clam" in style.theme_names():
+            style.theme_use("clam")
+        style.configure("Title.TLabel", font=("TkDefaultFont", 15, "bold"))
+        style.configure("Big.TButton", padding=(14, 6))
+        style.configure("Green.Horizontal.TProgressbar", background="#2e7d32", troughcolor="#e6e6e6")
+        self.job = None
+        self.queue = []
+        self.mode = tk.StringVar(value="recover")
+        self.dest = tk.StringVar()
+        self.image_path = tk.StringVar()
+        self.deleted_only = tk.BooleanVar(value=False)
+        self.deep = tk.BooleanVar(value=False)
+        self.type_vars = {k: tk.BooleanVar(value=(k is None)) for _, k in self.TYPES}
+        self.source = None
+        self.source_size = 0
+        self.disk_rows = {}
+
+        m = ttk.Frame(root, padding=14)
+        m.pack(fill="both", expand=True)
+        ttk.Label(m, text="Recover files from hard drives, USB sticks and memory cards",
+                  style="Title.TLabel").pack(anchor="w")
+        ttk.Label(m, wraplength=860, foreground="#a33", text=(
+            "If the drive clicks, grinds or does not spin, stop and use a professional recovery service. "
+            "Never format or initialise the drive. Save recovered files to a different drive. "
+            "This program only reads the drive you recover from.")).pack(anchor="w", pady=(2, 8))
+
+        f1 = ttk.LabelFrame(m, text=" 1. Drive to recover from ", padding=8)
+        f1.pack(fill="x")
+        self.disks = ttk.Treeview(f1, columns=("size", "desc", "path"), show="headings", height=4,
+                                  selectmode="browse")
+        for col, text, w in (("size", "Size", 90), ("desc", "Drive", 440), ("path", "Device", 220)):
+            self.disks.heading(col, text=text)
+            self.disks.column(col, width=w, stretch=(col == "desc"))
+        self.disks.pack(fill="x")
+        self.disks.bind("<<TreeviewSelect>>", self.on_disk)
+        b1 = ttk.Frame(f1)
+        b1.pack(fill="x", pady=(6, 0))
+        ttk.Button(b1, text="Refresh list", command=self.refresh_disks).pack(side="left")
+        ttk.Button(b1, text="Use an image file instead...", command=self.pick_image_source).pack(side="left", padx=6)
+        self.source_label = ttk.Label(b1, text="No drive selected")
+        self.source_label.pack(side="left", padx=10)
+
+        f2 = ttk.LabelFrame(m, text=" 2. Where to save recovered files ", padding=8)
+        f2.pack(fill="x", pady=8)
+        e = ttk.Entry(f2, textvariable=self.dest)
+        e.pack(side="left", fill="x", expand=True)
+        ttk.Button(f2, text="Choose folder...", command=self.pick_dest).pack(side="left", padx=6)
+        self.free_label = ttk.Label(f2, text="")
+        self.free_label.pack(side="left")
+        self.dest.trace_add("write", lambda *a: self.update_free())
+
+        f3 = ttk.LabelFrame(m, text=" 3. What to do ", padding=8)
+        f3.pack(fill="x")
+        for val, text in (("preview", "Show me what can be recovered first (copies nothing, then pick files)"),
+                          ("recover", "Recover files now  (drive works, files are missing or deleted, or shows as RAW)"),
+                          ("image", "Clone the drive to an image first  (drive is slow, freezes or has read errors)")):
+            ttk.Radiobutton(f3, text=text, value=val, variable=self.mode,
+                            command=self.on_mode).pack(anchor="w")
+        self.img_row = ttk.Frame(f3)
+        ttk.Label(self.img_row, text="Image file:").pack(side="left", padx=(22, 4))
+        ttk.Entry(self.img_row, textvariable=self.image_path).pack(side="left", fill="x", expand=True)
+        ttk.Button(self.img_row, text="Save as...", command=self.pick_image_dest).pack(side="left", padx=6)
+        tf = ttk.Frame(f3)
+        tf.pack(fill="x", pady=(8, 0))
+        ttk.Label(tf, text="Files:").pack(side="left")
+        for text, key in self.TYPES:
+            ttk.Checkbutton(tf, text=text, variable=self.type_vars[key],
+                            command=lambda k=key: self.on_type(k)).pack(side="left", padx=4)
+        of = ttk.Frame(f3)
+        of.pack(fill="x", pady=(4, 0))
+        ttk.Checkbutton(of, text="Deleted files only", variable=self.deleted_only).pack(side="left")
+        ttk.Checkbutton(of, text="Also deep scan for files without names (slower)",
+                        variable=self.deep).pack(side="left", padx=16)
+
+        bf = ttk.Frame(m)
+        bf.pack(fill="x", pady=10)
+        self.start_btn = ttk.Button(bf, text="Start", style="Big.TButton", command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(bf, text="Stop", style="Big.TButton", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=6)
+        self.open_btn = ttk.Button(bf, text="Open results folder", command=self.open_results, state="disabled")
+        self.open_btn.pack(side="left")
+        if not is_admin() and not IS_WIN:
+            ttk.Label(bf, text="You will be asked for your password to read the drive.").pack(side="right")
+
+        pf = ttk.LabelFrame(m, text=" Progress ", padding=8)
+        pf.pack(fill="both", expand=True)
+        self.phase = ttk.Label(pf, text="Ready.")
+        self.phase.pack(anchor="w")
+        self.bar = ttk.Progressbar(pf, maximum=100, style="Green.Horizontal.TProgressbar")
+        self.bar.pack(fill="x", pady=4)
+        self.detail = ttk.Label(pf, text="")
+        self.detail.pack(anchor="w")
+        lf = ttk.Frame(pf)
+        lf.pack(fill="both", expand=True, pady=(6, 0))
+        self.log = tk.Text(lf, height=7, wrap="word", state="disabled", font=("TkFixedFont", 9))
+        sb = ttk.Scrollbar(lf, command=self.log.yview)
+        self.log.configure(yscrollcommand=sb.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.on_mode()
+        self.refresh_disks()
+        root.update_idletasks()             # size the window to its contents, within the screen
+        h = min(root.winfo_reqheight() + 20, root.winfo_screenheight() - 80)
+        root.geometry("%dx%d" % (max(920, root.winfo_reqwidth()), h))
+
+    # ---- inputs
+    def refresh_disks(self):
+        self.disks.delete(*self.disks.get_children())
+        self.disk_rows = {}
+        for path, desc, size in list_disks():
+            iid = self.disks.insert("", "end", values=(human(size) if size else "", desc, path))
+            self.disk_rows[iid] = (path, size)
+        if not self.disk_rows:
+            self.say("No drives could be listed. Use 'Use an image file instead', or check permissions.")
+
+    def on_disk(self, _evt=None):
+        sel = self.disks.selection()
+        if sel:
+            self.source, self.source_size = self.disk_rows[sel[0]]
+            self.source_label.configure(text="Selected: %s" % self.source)
+
+    def pick_image_source(self):
+        p = self.fd.askopenfilename(title="Choose a disk image file")
+        if p:
+            self.disks.selection_remove(*self.disks.selection())
+            self.source = p
+            self.source_size = os.path.getsize(p)
+            self.source_label.configure(text="Image: %s" % p)
+
+    def pick_dest(self):
+        p = self.fd.askdirectory(title="Folder to save recovered files")
+        if p:
+            self.dest.set(p)
+
+    def pick_image_dest(self):
+        p = self.fd.asksaveasfilename(title="Save the drive image as", defaultextension=".img",
+                                      initialfile="drive.img")
+        if p:
+            self.image_path.set(p)
+
+    def update_free(self):
+        f = free_space(self.dest.get()) if self.dest.get().strip() else None
+        self.free_label.configure(text=("%s free" % human(f)) if f is not None else "")
+
+    def on_mode(self):
+        if self.mode.get() == "image":
+            self.img_row.pack(fill="x", pady=(4, 0), after=self.img_row.master.winfo_children()[2])
+        else:
+            self.img_row.pack_forget()
+
+    def on_type(self, key):
+        if key is None and self.type_vars[None].get():
+            for k, v in self.type_vars.items():
+                if k is not None:
+                    v.set(False)
+        elif key is not None and self.type_vars[key].get():
+            self.type_vars[None].set(False)
+        if not any(v.get() for v in self.type_vars.values()):
+            self.type_vars[None].set(True)
+
+    def filters(self):
+        groups = [k for k, v in self.type_vars.items() if k is not None and v.get()]
+        args = []
+        if groups:
+            args += ["--ext", ",".join(groups)]
+        if self.deleted_only.get():
+            args.append("--deleted-only")
+        return args
+
+    # ---- running
+    def say(self, text):
+        self.log.configure(state="normal")
+        self.log.insert("end", text if text.endswith("\n") else text + "\n")
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def start(self):
+        if self.job:
+            return
+        src, dest = self.source, self.dest.get().strip()
+        if not src:
+            self.mb.showwarning("HDD Recover", "Choose the drive (or image file) to recover from.")
+            return
+        if not dest:
+            self.mb.showwarning("HDD Recover", "Choose a folder to save the recovered files in.")
+            return
+        os.makedirs(dest, exist_ok=True)
+        steps = []
+        work = src
+        if self.mode.get() == "image":
+            img = self.image_path.get().strip()
+            if not img:
+                self.mb.showwarning("HDD Recover", "Choose where to save the drive image.")
+                return
+            f = free_space(img)
+            if f is not None and self.source_size and f < self.source_size and not self.mb.askyesno(
+                    "HDD Recover", "Only %s is free there but the image needs %s. Continue anyway?" % (
+                        human(f), human(self.source_size))):
+                return
+            steps.append(("Cloning the drive", ["image", src, img], True))
+            work = img
+        list_only = self.mode.get() == "preview"
+        rec = ["recover", work, dest] + self.filters() + (["--list-only"] if list_only else ["--resume"])
+        steps.append(("Looking for files" if list_only else "Recovering files", rec, is_device(work)))
+        if self.deep.get() and not list_only:
+            steps.append(("Deep scan", ["carve", work, os.path.join(dest, "Carved"), "--unallocated-only"],
+                          is_device(work)))
+        self.work, self.list_only = work, list_only
+        self.queue = steps
+        self.open_btn.configure(state="disabled")
+        self.next_step()
+
+    def run_selected(self, keys):
+        sel_file = os.path.join(self.dest.get().strip(), ".selection.txt")
+        with open(sel_file, "w", encoding="utf-8") as f:
+            f.write("\n".join(keys) + "\n")
+        self.list_only = False
+        self.queue = [("Recovering selected files", ["recover", self.work, self.dest.get().strip(),
+                                                     "--select", sel_file, "--resume"], is_device(self.work))]
+        self.next_step()
+
+    def next_step(self):
+        if not self.queue:
+            return
+        title, args, admin = self.queue.pop(0)
+        self.phase.configure(text=title + "...")
+        self.bar.configure(value=0)
+        self.detail.configure(text="")
+        self.say("\n== %s ==" % title)
+        self.start_btn.configure(state="disabled")
+        self.stop_btn.configure(state="normal")
+        self.current = (title, args)
+        self.job = Job(args, admin, lambda code: self.root.after(0, self.job_done, code))
+        self.root.after(300, self.poll)
+
+    def poll(self):
+        job = self.job
+        if not job:
+            return
+        text = job.new_log()
+        if text:
+            self.say(text.rstrip("\n"))
+        st = job.read_status()
+        if st and "pct" in st:
+            self.bar.configure(value=st["pct"])
+            eta = time.strftime("%H:%M:%S", time.gmtime(min(st["eta"], 359999)))
+            self.detail.configure(text="%s   %.1f%%   %s of %s   %s/s   time left %s   %s" % (
+                st["label"], st["pct"], human(st["done"]), human(st["total"]), human(st["rate"]), eta,
+                st.get("extra", "")[:50]))
+        self.root.after(400, self.poll)
+
+    def job_done(self, code):
+        job, self.job = self.job, None
+        text = job.new_log() if job else ""
+        if text:
+            self.say(text.rstrip("\n"))
+        self.stop_btn.configure(state="normal" if self.queue and code == 0 else "disabled")
+        title, args = self.current
+        if code == 0 and self.queue:
+            self.next_step()
+            return
+        self.start_btn.configure(state="normal")
+        self.stop_btn.configure(state="disabled")
+        dest = self.dest.get().strip()
+        if code == 2:
+            self.phase.configure(text="Stopped. Press Start again to carry on where it left off.")
+        elif code == 3:
+            self.phase.configure(text="No readable file system found.")
+            if self.mb.askyesno("HDD Recover", "No readable file system was found on this drive.\n\n"
+                                "Run a deep scan? It finds photos, videos and documents by their content, "
+                                "but without their original names."):
+                self.queue = [("Deep scan", ["carve", self.work, os.path.join(dest, "Carved")],
+                               is_device(self.work))]
+                self.next_step()
+        elif code in (4, 126, 127):
+            self.phase.configure(text="Administrator permission is needed to read this drive.")
+            if IS_WIN:
+                self.say("Close this program, right click it and choose 'Run as administrator'.")
+        elif code:
+            self.phase.configure(text="Something went wrong (code %s). See the messages below." % code)
+        elif args[0] == "recover" and "--list-only" in args:
+            self.bar.configure(value=100)
+            self.phase.configure(text="Scan finished. Choose the files to recover.")
+            Results(self, read_reports(dest))
+        else:
+            self.bar.configure(value=100)
+            self.phase.configure(text="Finished. Your files are in %s" % dest)
+            self.open_btn.configure(state="normal")
+            self.say("Finished. Check the report CSV files in the results folder for each file's condition.")
+
+    def stop(self):
+        if self.job:
+            self.queue = []
+            self.job.stop()
+            self.phase.configure(text="Stopping...")
+
+    def open_results(self):
+        open_in_file_manager(self.dest.get().strip())
+
+
+class Results:
+    """Window listing everything the scan found, to pick what to recover."""
+    MAX_SHOWN = 20000
+
+    def __init__(self, app, rows):
+        tk, ttk = app.tk, app.ttk
+        self.app, self.rows = app, rows
+        w = self.win = tk.Toplevel(app.root)
+        w.title("Files found: %d" % len(rows))
+        w.geometry("980x620")
+        top = ttk.Frame(w, padding=8)
+        top.pack(fill="x")
+        ttk.Label(top, text="Search:").pack(side="left")
+        self.q = tk.StringVar()
+        ent = ttk.Entry(top, textvariable=self.q, width=30)
+        ent.pack(side="left", padx=4)
+        self.show = tk.StringVar(value="all")
+        for val, text in (("all", "All"), ("existing", "Existing"), ("deleted", "Deleted"), ("good", "Good only")):
+            ttk.Radiobutton(top, text=text, value=val, variable=self.show, command=self.fill).pack(side="left", padx=3)
+        self.q.trace_add("write", lambda *a: self.fill())
+        frame = ttk.Frame(w, padding=(8, 0))
+        frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(frame, columns=("size", "modified", "cond"), selectmode="extended")
+        self.tree.heading("#0", text="File")
+        self.tree.heading("size", text="Size")
+        self.tree.heading("modified", text="Modified")
+        self.tree.heading("cond", text="Condition")
+        self.tree.column("#0", width=520)
+        self.tree.column("size", width=90, anchor="e", stretch=False)
+        self.tree.column("modified", width=130, stretch=False)
+        self.tree.column("cond", width=210)
+        self.tree.tag_configure("bad", foreground="#a33")
+        sb = ttk.Scrollbar(frame, command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self.count())
+        bot = ttk.Frame(w, padding=8)
+        bot.pack(fill="x")
+        ttk.Button(bot, text="Select all shown", command=self.select_all).pack(side="left")
+        ttk.Button(bot, text="Clear selection",
+                   command=lambda: self.tree.selection_remove(*self.tree.selection())).pack(side="left", padx=6)
+        self.sel_label = ttk.Label(bot, text="")
+        self.sel_label.pack(side="left", padx=10)
+        ttk.Button(bot, text="Recover selected", style="Big.TButton", command=self.recover).pack(side="right")
+        self.fill()
+
+    def fill(self):
+        self.tree.delete(*self.tree.get_children())
+        q = self.q.get().lower().strip()
+        mode = self.show.get()
+        self.items = {}
+        shown = 0
+        for i, (key, path, size, mod, cond, ok) in enumerate(self.rows):
+            if not ok:
+                continue
+            if q and q not in path.lower():
+                continue
+            deleted = path.startswith("Deleted/")
+            if (mode == "existing" and deleted) or (mode == "deleted" and not deleted) or \
+                    (mode == "good" and cond != "good"):
+                continue
+            iid = self.tree.insert("", "end", text=path, values=(human(size), mod, cond),
+                                   tags=() if cond == "good" else ("bad",))
+            self.items[iid] = i
+            shown += 1
+            if shown >= self.MAX_SHOWN:
+                break
+        self.win.title("Files found: %d   (showing %d%s)" % (
+            len(self.rows), shown, ", narrow with the search box" if shown >= self.MAX_SHOWN else ""))
+        self.count()
+
+    def select_all(self):
+        self.tree.selection_set(self.tree.get_children())
+        self.count()
+
+    def count(self):
+        sel = self.tree.selection()
+        size = sum(self.rows[self.items[i]][2] for i in sel)
+        self.sel_label.configure(text="%d files selected (%s)" % (len(sel), human(size)))
+
+    def recover(self):
+        sel = self.tree.selection()
+        if not sel:
+            self.app.mb.showinfo("HDD Recover", "Select the files to recover first.", parent=self.win)
+            return
+        keys = [self.rows[self.items[i]][0] for i in sel]
+        self.win.destroy()
+        self.app.run_selected(keys)
 
 
 def cmd_disks(a):
@@ -3011,12 +3637,44 @@ def cmd_disks(a):
 
 # --------------------------------------------------------------------------
 
+def _take_worker_options(argv):
+    """Options used when the graphical interface runs this program as its worker."""
+    out, i = [], 0
+    while i < len(argv):
+        k = argv[i]
+        if k in ("--status", "--stop-file", "--log", "--owner") and i + 1 < len(argv):
+            v = argv[i + 1]
+            if k == "--status":
+                RUN["status"] = v
+            elif k == "--stop-file":
+                RUN["stop"] = v
+            elif k == "--owner":
+                uid, gid = v.split(":")
+                RUN["owner"] = (int(uid), int(gid))
+            else:
+                f = open(v, "a", encoding="utf-8", buffering=1)
+                sys.stdout = sys.stderr = f
+            i += 2
+            continue
+        if not k.startswith("-psn_"):          # macOS Finder adds this to app launches
+            out.append(k)
+        i += 1
+    return out
+
+
 def main():
+    argv = _take_worker_options(sys.argv[1:])
+    if sys.stdout is None:                      # windowed builds have no console
+        sys.stdout = sys.stderr = open(os.devnull, "w")
     if hasattr(sys.stdout, "reconfigure"):
         try:
             sys.stdout.reconfigure(errors="replace")
         except Exception:
             pass
+    if not argv:
+        if gui_available() and not (sys.stdin and sys.stdin.isatty() and os.environ.get("HDD_RECOVER_TEXT")):
+            run_gui()
+            return
     ap = argparse.ArgumentParser(description="Hard drive recovery: image, scan, recover (NTFS), carve.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sp = ap.add_subparsers(dest="cmd")
@@ -3057,6 +3715,7 @@ def main():
     p.add_argument("--list-only", action="store_true", help="only write the report, copy nothing")
     p.add_argument("--resume", action="store_true",
                    help="skip files already recovered by an earlier run (same name and size)")
+    p.add_argument("--select", help="text file listing report paths to recover (one per line)")
     p.set_defaults(fn=cmd_recover)
 
     p = sp.add_parser("carve", help="find files by signature in raw sectors")
@@ -3071,7 +3730,10 @@ def main():
     p.add_argument("--end", type=int, default=0)
     p.set_defaults(fn=cmd_carve)
 
-    a = ap.parse_args()
+    p = sp.add_parser("gui", help="open the graphical interface")
+    p.set_defaults(fn=lambda a: run_gui())
+
+    a = ap.parse_args(argv)
     if not a.cmd:
         if sys.stdin.isatty():
             a.fn = cmd_wizard
@@ -3079,18 +3741,36 @@ def main():
             ap.print_help()
             return
     wizard = a.fn is cmd_wizard
+    code = 0
     try:
         a.fn(a)
     except PermissionError as e:
         print("Permission denied: %s\nRun as Administrator (Windows) or with sudo (Linux/macOS)." % e)
+        code = 4
     except KeyboardInterrupt:
+        RUN["stopped"] = True
         print("\nStopped.")
+    except SystemExit as e:
+        code = e.code if isinstance(e.code, int) else 1
+        if not isinstance(e.code, int) and e.code:
+            print(e.code)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        print("Error: %s" % e)
+        code = 1
     finally:
+        for out in RUN["outputs"]:
+            give_back(out)
         if wizard and IS_WIN:          # keep a double-clicked window open
             try:
                 input("\nPress Enter to close this window.")
             except EOFError:
                 pass
+    if RUN["stopped"]:
+        code = 2
+    write_status(finished=True, code=code)
+    sys.exit(code)
 
 
 if __name__ == "__main__":
