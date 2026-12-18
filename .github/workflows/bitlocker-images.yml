@@ -1,0 +1,22 @@
+name: BitLocker test disks
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  make:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build BitLocker disks
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File tests\bitlocker_build.ps1
+      - name: Compress
+        shell: bash
+        run: cd out && for f in *.vhd; do gzip -9 "$f"; done; ls -la
+      - name: Save results to a branch
+        shell: bash
+        run: |
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          git checkout --orphan ci-bitlocker-images
+          git rm -rq --cached . ; mkdir -p keep; mv out keep/
+          git add keep; git commit -qm "BitLocker test disks"; git push -f origin ci-bitlocker-images

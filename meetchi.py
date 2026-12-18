@@ -6572,6 +6572,385 @@ def _ios_file_info(blob):
         return None, None
 
 
+# --------------------------------------------------------------------------
+# AES, for encrypted iPhone backups and BitLocker. Uses the 'cryptography' package when it is
+# installed (fast; the Meetchi apps include it), otherwise a small pure Python version (slow).
+# --------------------------------------------------------------------------
+
+def _aes_tables():
+    def mul0(a, b):
+        r = 0
+        while b:
+            if b & 1:
+                r ^= a
+            a = ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+            b >>= 1
+        return r
+    rotl = lambda b, n: ((b << n) | (b >> (8 - n))) & 0xFF
+    sbox = [0] * 256
+    inv = [0] * 256
+    for x in range(256):
+        y = next((y for y in range(1, 256) if mul0(x, y) == 1), 0) if x else 0
+        s_ = y ^ rotl(y, 1) ^ rotl(y, 2) ^ rotl(y, 3) ^ rotl(y, 4) ^ 0x63
+        sbox[x] = s_
+        inv[s_] = x
+
+    def xt(a):
+        return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else a << 1
+
+    def mul(a, b):
+        r = 0
+        while b:
+            if b & 1:
+                r ^= a
+            a = xt(a)
+            b >>= 1
+        return r
+    te = [0] * 256
+    td = [0] * 256
+    for i in range(256):
+        s = sbox[i]
+        te[i] = (mul(s, 2) << 24) | (s << 16) | (s << 8) | mul(s, 3)
+        v = inv[i]
+        td[i] = (mul(v, 14) << 24) | (mul(v, 9) << 16) | (mul(v, 13) << 8) | mul(v, 11)
+    return sbox, inv, te, td, mul
+
+
+_AES_T = None
+
+
+class PyAES:
+    """AES block cipher (FIPS 197), table based."""
+
+    def __init__(self, key):
+        global _AES_T
+        if _AES_T is None:
+            _AES_T = _aes_tables()
+        self.sbox, self.inv, te, td, mul = _AES_T
+        rot = lambda t, n: [((x >> n) | (x << (32 - n))) & 0xFFFFFFFF for x in t]
+        self.te = [te, rot(te, 8), rot(te, 16), rot(te, 24)]
+        self.td = [td, rot(td, 8), rot(td, 16), rot(td, 24)]
+        nk = len(key) // 4
+        if nk not in (4, 6, 8):
+            raise ValueError("AES key must be 16, 24 or 32 bytes")
+        self.nr = nk + 6
+        w = [int.from_bytes(key[4 * i:4 * i + 4], "big") for i in range(nk)]
+        rcon = 1
+        sb = self.sbox
+        for i in range(nk, 4 * (self.nr + 1)):
+            t = w[i - 1]
+            if i % nk == 0:
+                t = ((t << 8) & 0xFFFFFFFF) | (t >> 24)
+                t = (sb[t >> 24] << 24) | (sb[(t >> 16) & 255] << 16) | (sb[(t >> 8) & 255] << 8) | sb[t & 255]
+                t ^= rcon << 24
+                rcon = ((rcon << 1) ^ 0x1B) & 0xFF if rcon & 0x80 else rcon << 1
+            elif nk > 6 and i % nk == 4:
+                t = (sb[t >> 24] << 24) | (sb[(t >> 16) & 255] << 16) | (sb[(t >> 8) & 255] << 8) | sb[t & 255]
+            w.append(w[i - nk] ^ t)
+        self.ek = w
+        # decryption round keys: reverse order, InvMixColumns on the middle ones
+        dk = []
+        for r in range(self.nr, -1, -1):
+            rk = w[4 * r:4 * r + 4]
+            if 0 < r < self.nr:
+                rk = [self._inv_mix(x, mul) for x in rk]
+            dk += rk
+        self.dk = dk
+
+    @staticmethod
+    def _inv_mix(x, mul):
+        b = [(x >> 24) & 255, (x >> 16) & 255, (x >> 8) & 255, x & 255]
+        o = [mul(b[0], 14) ^ mul(b[1], 11) ^ mul(b[2], 13) ^ mul(b[3], 9),
+             mul(b[0], 9) ^ mul(b[1], 14) ^ mul(b[2], 11) ^ mul(b[3], 13),
+             mul(b[0], 13) ^ mul(b[1], 9) ^ mul(b[2], 14) ^ mul(b[3], 11),
+             mul(b[0], 11) ^ mul(b[1], 13) ^ mul(b[2], 9) ^ mul(b[3], 14)]
+        return (o[0] << 24) | (o[1] << 16) | (o[2] << 8) | o[3]
+
+    def encrypt(self, block):
+        T0, T1, T2, T3 = self.te
+        k = self.ek
+        s0, s1, s2, s3 = (int.from_bytes(block[i:i + 4], "big") ^ k[i // 4] for i in (0, 4, 8, 12))
+        for r in range(1, self.nr):
+            o = 4 * r
+            t0 = T0[s0 >> 24] ^ T1[(s1 >> 16) & 255] ^ T2[(s2 >> 8) & 255] ^ T3[s3 & 255] ^ k[o]
+            t1 = T0[s1 >> 24] ^ T1[(s2 >> 16) & 255] ^ T2[(s3 >> 8) & 255] ^ T3[s0 & 255] ^ k[o + 1]
+            t2 = T0[s2 >> 24] ^ T1[(s3 >> 16) & 255] ^ T2[(s0 >> 8) & 255] ^ T3[s1 & 255] ^ k[o + 2]
+            t3 = T0[s3 >> 24] ^ T1[(s0 >> 16) & 255] ^ T2[(s1 >> 8) & 255] ^ T3[s2 & 255] ^ k[o + 3]
+            s0, s1, s2, s3 = t0, t1, t2, t3
+        sb = self.sbox
+        o = 4 * self.nr
+        out = b""
+        for a, b_, c, d, kk in ((s0, s1, s2, s3, k[o]), (s1, s2, s3, s0, k[o + 1]),
+                                (s2, s3, s0, s1, k[o + 2]), (s3, s0, s1, s2, k[o + 3])):
+            v = (sb[a >> 24] << 24) | (sb[(b_ >> 16) & 255] << 16) | (sb[(c >> 8) & 255] << 8) | sb[d & 255]
+            out += (v ^ kk).to_bytes(4, "big")
+        return out
+
+    def decrypt(self, block):
+        T0, T1, T2, T3 = self.td
+        k = self.dk
+        s0, s1, s2, s3 = (int.from_bytes(block[i:i + 4], "big") ^ k[i // 4] for i in (0, 4, 8, 12))
+        for r in range(1, self.nr):
+            o = 4 * r
+            t0 = T0[s0 >> 24] ^ T1[(s3 >> 16) & 255] ^ T2[(s2 >> 8) & 255] ^ T3[s1 & 255] ^ k[o]
+            t1 = T0[s1 >> 24] ^ T1[(s0 >> 16) & 255] ^ T2[(s3 >> 8) & 255] ^ T3[s2 & 255] ^ k[o + 1]
+            t2 = T0[s2 >> 24] ^ T1[(s1 >> 16) & 255] ^ T2[(s0 >> 8) & 255] ^ T3[s3 & 255] ^ k[o + 2]
+            t3 = T0[s3 >> 24] ^ T1[(s2 >> 16) & 255] ^ T2[(s1 >> 8) & 255] ^ T3[s0 & 255] ^ k[o + 3]
+            s0, s1, s2, s3 = t0, t1, t2, t3
+        ib = self.inv
+        o = 4 * self.nr
+        out = b""
+        for a, b_, c, d, kk in ((s0, s3, s2, s1, k[o]), (s1, s0, s3, s2, k[o + 1]),
+                                (s2, s1, s0, s3, k[o + 2]), (s3, s2, s1, s0, k[o + 3])):
+            v = (ib[a >> 24] << 24) | (ib[(b_ >> 16) & 255] << 16) | (ib[(c >> 8) & 255] << 8) | ib[d & 255]
+            out += (v ^ kk).to_bytes(4, "big")
+        return out
+
+
+def _crypto_lib():
+    if os.environ.get("MEETCHI_PURE_AES"):          # for testing the pure Python path
+        return None
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+        return Cipher, algorithms, modes
+    except Exception:
+        return None
+
+
+def have_fast_aes():
+    return _crypto_lib() is not None
+
+
+def _xor(a, b):
+    return (int.from_bytes(a, "big") ^ int.from_bytes(b, "big")).to_bytes(len(a), "big")
+
+
+def aes_ecb_encrypt(key, data):
+    lib = _crypto_lib()
+    if lib:
+        C, A, M = lib
+        e = C(A.AES(key), M.ECB()).encryptor()
+        return e.update(data) + e.finalize()
+    a = PyAES(key)
+    return b"".join(a.encrypt(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def aes_ecb_decrypt(key, data):
+    lib = _crypto_lib()
+    if lib:
+        C, A, M = lib
+        d = C(A.AES(key), M.ECB()).decryptor()
+        return d.update(data) + d.finalize()
+    a = PyAES(key)
+    return b"".join(a.decrypt(data[i:i + 16]) for i in range(0, len(data), 16))
+
+
+def aes_cbc_decrypt(key, iv, data):
+    data = data[:len(data) // 16 * 16]
+    lib = _crypto_lib()
+    if lib:
+        C, A, M = lib
+        d = C(A.AES(key), M.CBC(iv)).decryptor()
+        return d.update(data) + d.finalize()
+    a = PyAES(key)
+    out = []
+    prev = iv
+    for i in range(0, len(data), 16):
+        blk = data[i:i + 16]
+        out.append(_xor(a.decrypt(blk), prev))
+        prev = blk
+    return b"".join(out)
+
+
+def aes_ctr(key, counter_block, data):
+    """CTR mode with a full 16-byte big-endian counter block."""
+    lib = _crypto_lib()
+    if lib:
+        C, A, M = lib
+        e = C(A.AES(key), M.CTR(counter_block)).encryptor()
+        return e.update(data) + e.finalize()
+    a = PyAES(key)
+    c = int.from_bytes(counter_block, "big")
+    out = []
+    for i in range(0, len(data), 16):
+        ks = a.encrypt(((c + i // 16) & ((1 << 128) - 1)).to_bytes(16, "big"))
+        out.append(_xor(data[i:i + 16], ks[:len(data[i:i + 16])]))
+    return b"".join(out)
+
+
+def aes_xts_decrypt(key, tweak, data):
+    """XTS-AES: key is both halves (32 or 64 bytes); tweak is the 16-byte data unit number."""
+    lib = _crypto_lib()
+    if lib:
+        C, A, M = lib
+        d = C(A.AES(key), M.XTS(tweak)).decryptor()
+        return d.update(data) + d.finalize()
+    half = len(key) // 2
+    k1, k2 = PyAES(key[:half]), PyAES(key[half:])
+    t = int.from_bytes(k2.encrypt(tweak), "little")
+    out = []
+    for i in range(0, len(data) // 16 * 16, 16):
+        tb = t.to_bytes(16, "little")
+        out.append(_xor(k1.decrypt(_xor(data[i:i + 16], tb)), tb))
+        t <<= 1
+        if t >> 128:
+            t = (t & ((1 << 128) - 1)) ^ 0x87
+    return b"".join(out)
+
+
+def aes_key_unwrap(kek, wrapped):
+    """RFC 3394 key unwrap. Returns None if the integrity check fails (wrong password)."""
+    n = len(wrapped) // 8 - 1
+    a = wrapped[:8]
+    r = [wrapped[8 * (i + 1):8 * (i + 2)] for i in range(n)]
+    lib = _crypto_lib()
+    dec = (lambda b: aes_ecb_decrypt(kek, b)) if lib else PyAES(kek).decrypt
+    for j in range(5, -1, -1):
+        for i in range(n, 0, -1):
+            t = (n * j + i).to_bytes(8, "big")
+            b = dec(_xor(a, t) + r[i - 1])
+            a, r[i - 1] = b[:8], b[8:]
+    if a != b"\xa6" * 8:
+        return None
+    return b"".join(r)
+
+
+def aes_cbc_decrypt_stream(key, fin, fout, size, chunk=4 << 20):
+    """Decrypt AES-CBC (zero IV) from fin to fout, keeping only the first `size` bytes."""
+    iv = bytes(16)
+    left = size
+    while left > 0:
+        check_stop()
+        data = fin.read(chunk)
+        if not data:
+            break
+        data = data[:len(data) // 16 * 16]
+        if not data:
+            break
+        plain = aes_cbc_decrypt(key, iv, data)
+        iv = data[-16:]
+        fout.write(plain[:left])
+        left -= min(left, len(plain))
+
+
+# ---- encrypted iPhone and iPad backups
+
+def _ios_tlv(blob):
+    i = 0
+    while i + 8 <= len(blob):
+        n = be32(blob, i + 4)
+        yield blob[i:i + 4], blob[i + 8:i + 8 + n]
+        i += 8 + n
+
+
+class IosKeybag:
+    def __init__(self, blob):
+        self.attrs, self.classes = {}, {}
+        self.uuid = self.wrap = None
+        cur = None
+        for tag, val in _ios_tlv(blob):
+            v = be32(val, 0) if len(val) == 4 else val
+            if tag == b"UUID" and self.uuid is None:
+                self.uuid = val
+            elif tag == b"WRAP" and self.wrap is None:
+                self.wrap = v
+            elif tag == b"UUID":
+                if cur and b"CLAS" in cur:
+                    self.classes[cur[b"CLAS"]] = cur
+                cur = {b"UUID": val}
+            elif tag in (b"CLAS", b"WRAP", b"WPKY", b"KTYP", b"PBKY") and cur is not None:
+                cur[tag] = v
+            else:
+                self.attrs[tag] = v
+        if cur and b"CLAS" in cur:
+            self.classes[cur[b"CLAS"]] = cur
+
+    def unlock(self, password):
+        """True if the password is right. Takes a few seconds: Apple makes guessing slow on purpose."""
+        import hashlib
+        pw = password.encode("utf-8")
+        if b"DPSL" in self.attrs and b"DPIC" in self.attrs:
+            pw = hashlib.pbkdf2_hmac("sha256", pw, self.attrs[b"DPSL"], self.attrs[b"DPIC"], 32)
+        key = hashlib.pbkdf2_hmac("sha1", pw, self.attrs[b"SALT"], self.attrs[b"ITER"], 32)
+        unlocked = 0
+        for c in self.classes.values():
+            if b"WPKY" in c and (c.get(b"WRAP", 0) & 2):
+                k = aes_key_unwrap(key, c[b"WPKY"])
+                if k is None:
+                    return False
+                c[b"KEY"] = k
+                unlocked += 1
+        return unlocked > 0
+
+    def unwrap(self, cls, wrapped):
+        c = self.classes.get(cls)
+        if not c or b"KEY" not in c:
+            return None
+        return aes_key_unwrap(c[b"KEY"], wrapped)
+
+
+def ios_open_encrypted(bdir, manifest, password):
+    """Unlock an encrypted backup. Returns (keybag, path of a decrypted copy of Manifest.db) or raises."""
+    import tempfile
+    kb = IosKeybag(manifest["BackupKeyBag"])
+    if not kb.unlock(password):
+        raise ValueError("wrong password")
+    mk = manifest.get("ManifestKey")
+    if not mk:
+        raise ValueError("this backup has no ManifestKey (made before iOS 10.2), which isn't supported")
+    key = kb.unwrap(u32(mk, 0), mk[4:])
+    if key is None:
+        raise ValueError("the backup's index key couldn't be unwrapped")
+    fd, tmp = tempfile.mkstemp(prefix="meetchi_manifest_", suffix=".db")
+    with os.fdopen(fd, "wb") as out, open(os.path.join(bdir, "Manifest.db"), "rb") as fin:
+        aes_cbc_decrypt_stream(key, fin, out, os.path.getsize(os.path.join(bdir, "Manifest.db")))
+    return kb, tmp
+
+
+def _ios_file_record(blob):
+    """Size, modification time, wrapped key and protection class from a Manifest.db 'file' column."""
+    import plistlib
+    try:
+        pl = plistlib.loads(blob)
+        objs = pl.get("$objects", [])
+        top = pl.get("$top", {}).get("root")
+        idx = top.data if hasattr(top, "data") else 1
+        mb = objs[idx] if idx < len(objs) else objs[1]
+        ek = mb.get("EncryptionKey")
+        if hasattr(ek, "data"):
+            ek = objs[ek.data]
+        if isinstance(ek, dict):
+            ek = ek.get("NS.data")
+        return mb.get("Size"), mb.get("LastModified"), ek, mb.get("ProtectionClass")
+    except Exception:
+        return None, None, None, None
+
+
+def get_secret(a, what):
+    """A password or recovery key: from a one-time file the window wrote, the environment, or a prompt."""
+    path = getattr(a, "secret_file", None) or RUN.get("secret_file")
+    RUN["secret_file"] = None
+    if path:
+        try:
+            with open(path, encoding="utf-8") as f:
+                value = f.read().rstrip("\r\n")
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return value
+    if getattr(a, "password", None):
+        return a.password
+    env = os.environ.get("MEETCHI_SECRET")
+    if env:
+        return env
+    if sys.stdin and sys.stdin.isatty():
+        import getpass
+        return getpass.getpass("%s: " % what)
+    return None
+
+
 def cmd_ios_backup(a):
     import plistlib
     import shutil
@@ -6588,6 +6967,8 @@ def cmd_ios_backup(a):
             RUN["select"] = {line.rstrip("\n") for line in f if line.strip()}
     exts = parse_exts(a.ext)
     total_files = 0
+    secret = None
+    locked = 0
     for bi, bdir in enumerate(backups, 1):
         info = {}
         for n in ("Info.plist", "Manifest.plist"):
@@ -6601,14 +6982,30 @@ def cmd_ios_backup(a):
         label = "%s%s" % (name, (" " + when.strftime("%Y-%m-%d")) if hasattr(when, "strftime") else "")
         print("\nBackup %d: %s (%s, iOS %s)" % (bi, label, info.get("Product Type", "device"),
                                                info.get("Product Version", "?")))
-        if info.get("IsEncrypted"):
-            print("  This backup is encrypted with a password, so its files can't be read. In iTunes or Finder, "
-                  "untick 'Encrypt local backup' (needs the password) and back up again, then run this.")
-            continue
         db = os.path.join(bdir, "Manifest.db")
         if not os.path.isfile(db):
             print("  No Manifest.db: this is a very old backup format (before iOS 10), which isn't supported.")
             continue
+        kb = tmp_db = None
+        if info.get("IsEncrypted"):
+            if secret is None:
+                secret = get_secret(a, "Backup password") or ""
+            if not secret:
+                print("  This backup is encrypted. Meetchi needs the password that was set for it in iTunes or "
+                      "Finder ('Encrypt local backup').")
+                locked += 1
+                continue
+            print("  Encrypted backup: checking the password (this takes a few seconds)...")
+            try:
+                kb, tmp_db = ios_open_encrypted(bdir, info, secret)
+            except (ValueError, KeyError, TypeError) as e:
+                print("  Can't open it: %s." % e)
+                locked += 1
+                continue
+            if not have_fast_aes():
+                print("  Note: decrypting without the 'cryptography' package is slow (about 1 MB a second). "
+                      "The Meetchi app includes it; for the script, run: pip install cryptography")
+            db = tmp_db
         try:
             con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3f"), uri=True)
             rows = con.execute("SELECT fileID, domain, relativePath, flags, file FROM Files WHERE flags = 1").fetchall()
@@ -6616,6 +7013,12 @@ def cmd_ios_backup(a):
         except sqlite3.DatabaseError as e:
             print("  Can't read Manifest.db (%s). The backup may be encrypted or damaged." % e)
             continue
+        finally:
+            if tmp_db:
+                try:
+                    os.remove(tmp_db)
+                except OSError:
+                    pass
         out_root = os.path.join(a.outdir, safe_name(label))
         saver = Saver(out_root, os.path.join(a.outdir, "iPhone_backup%d_report.csv" % bi), a.list_only,
                       None, a.resume)
@@ -6637,17 +7040,31 @@ def cmd_ios_backup(a):
             if not os.path.isfile(srcp):
                 srcp2 = os.path.join(bdir, fid)                   # some older backups are flat
                 srcp = srcp2 if os.path.isfile(srcp2) else None
-            size, mtime = _ios_file_info(blob)
-            todo.append((comps, srcp, size, mtime, fid))
-        total = sum((os.path.getsize(s) if s else 0) for _, s, _, _, _ in todo)
+            size, mtime, ek, pcls = _ios_file_record(blob)
+            todo.append((comps, srcp, size, mtime, fid, ek, pcls))
+        total = sum((os.path.getsize(s) if s else 0) for _, s, _, _, _, _, _ in todo)
         print("  %d files selected (%s)" % (len(todo), human(total)))
         prog = Progress("Copying      ", total or 1)
         done = 0
-        for comps, srcp, size, mtime, fid in todo:
+        for comps, srcp, size, mtime, fid, ek, pcls in todo:
             if srcp is None:
                 saver.w.writerow(["/".join(comps), size or "", "", "missing from the backup folder", "", fid])
                 continue
             sz = os.path.getsize(srcp)
+            if kb is not None:
+                fkey = kb.unwrap(pcls if pcls is not None else u32(ek, 0), ek[4:]) if ek and len(ek) > 8 else None
+                if fkey is None:
+                    saver.w.writerow(["/".join(comps), size or "", "", "its key couldn't be unwrapped", "", fid])
+                    continue
+                sz = size if size is not None else sz
+
+                def write(f, srcp=srcp, fkey=fkey, sz=sz):
+                    with open(long_path(srcp), "rb") as s:
+                        aes_cbc_decrypt_stream(fkey, s, f, sz)
+                saver.save(comps, sz, mtime, "good", fid, write)
+                done += os.path.getsize(srcp)
+                prog.show(done, comps[-1][:40])
+                continue
             cond = "good" if size in (None, sz) else "size differs from backup record"
 
             def write(f, srcp=srcp):
@@ -6664,6 +7081,8 @@ def cmd_ios_backup(a):
         print("  report: %s" % os.path.join(a.outdir, "iPhone_backup%d_report.csv" % bi))
     if not a.list_only:
         print("\nCopied %d files into %s" % (total_files, a.outdir))
+    if locked and not total_files:
+        sys.exit(5)                       # the window asks for the password and tries again
 
 
 # --------------------------------------------------------------------------
@@ -7112,7 +7531,7 @@ def open_in_file_manager(path):
 class Job:
     """One run of this tool in the background, with administrator rights when it reads a drive."""
 
-    def __init__(self, args, needs_admin, on_exit):
+    def __init__(self, args, needs_admin, on_exit, secret=None):
         import tempfile
         import threading
         self.dir = tempfile.mkdtemp(prefix="meetchi_")
@@ -7121,6 +7540,12 @@ class Job:
         self.log = os.path.join(self.dir, "log.txt")
         open(self.log, "w").close()
         extra = ["--status", self.status, "--stop-file", self.stopf, "--log", self.log]
+        if secret:              # a password or recovery key: a private one-time file the worker deletes
+            sp = os.path.join(self.dir, "secret")
+            fd = os.open(sp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(secret)
+            extra += ["--secret-file", sp]
         if not IS_WIN and hasattr(os, "getuid") and os.getuid() != 0:
             extra += ["--owner", "%d:%d" % (os.getuid(), os.getgid())]
         self.cmd = worker_command(extra + args)
@@ -7675,6 +8100,17 @@ TA = {
     "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
     "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
     "Health unknown": "நிலை தெரியவில்லை",
+    "This drive is locked with BitLocker. Enter its 48-digit recovery key.":
+        "இந்த டிரைவ் BitLocker ஆல் பூட்டப்பட்டுள்ளது. அதன் 48 இலக்க மீட்பு விசையை உள்ளிடவும்.",
+    "You can find it in your Microsoft account (aka.ms/myrecoverykey), on a printout, or in a file saved when "
+    "BitLocker was turned on. A BitLocker password also works.":
+        "அதை உங்கள் Microsoft கணக்கில் (aka.ms/myrecoverykey), அச்சிட்ட தாளில், அல்லது BitLocker இயக்கப்பட்டபோது "
+        "சேமித்த கோப்பில் காணலாம். BitLocker கடவுச்சொல்லும் வேலை செய்யும்.",
+    "This backup is encrypted. Enter the password that was set for it in iTunes or Finder ('Encrypt local "
+    "backup'). It is not your iPhone passcode.":
+        "இந்தக் காப்புப்பிரதி மறையாக்கப்பட்டுள்ளது. iTunes அல்லது Finder இல் ('Encrypt local backup') அமைத்த "
+        "கடவுச்சொல்லை உள்ளிடவும். இது உங்கள் iPhone கடவுக்குறியீடு அல்ல.",
+    "That didn't work. Check it and try again.": "அது வேலை செய்யவில்லை. சரிபார்த்து மீண்டும் முயலவும்.",
     "Repair a video\u2026": "வீடியோவைச் சரிசெய்\u2026",
     "A video won't play?": "வீடியோ இயங்கவில்லையா?",
     "Choose the video that won't play": "இயங்காத வீடியோவைத் தேர்வுசெய்யவும்",
@@ -7943,6 +8379,7 @@ class App:
         self.awake = Awake()
         self.source, self.source_size, self.source_kind, self.source_desc = None, 0, "disk", ""
         self.also = []
+        self.secret = None                  # kept in memory only, never saved
         self.dest = tk.StringVar()
         self.image_path = tk.StringVar()
         self.behaviour = tk.StringVar(value="ok")
@@ -8251,6 +8688,8 @@ class App:
                 self.dtree.selection_add(str(i))
 
     def set_source(self, path, kind, desc, size=0, also=()):
+        if path != self.source:
+            self.secret = None
         self.source, self.source_kind, self.source_desc, self.source_size = path, kind, desc, size
         self.also = list(also)
         self.src_info.configure(text="Selected: %s" % desc)
@@ -8625,7 +9064,7 @@ class App:
         self.detail.configure(text="")
         self.say("\n== %s ==" % title)
         self.awake.start()
-        self.job = Job(args, admin, lambda code: self.root.after(0, self.job_done, code))
+        self.job = Job(args, admin, lambda code: self.root.after(0, self.job_done, code), self.secret)
         self.root.after(300, self.poll)
 
     def poll(self):
@@ -8660,6 +9099,13 @@ class App:
         if code == 0 and self.queue:
             self.save_session()
             self.next_step()
+            return
+        if code == 5:                       # needs a password or recovery key, or the one given was wrong
+            if self.ask_secret(wrong=bool(self.secret)):
+                self.resume_current()
+            else:
+                self.clear_session()
+                self.show("source")
             return
         if code == 2:
             self.set_phase("Stopped. Press Continue to carry on where it left off.")
@@ -8707,6 +9153,24 @@ class App:
             self.clear_session()
             notify(self.root, "Meetchi", tr("Recovery finished"))
             self.show("finish")
+
+    def ask_secret(self, wrong=False):
+        from tkinter import simpledialog
+        bitlocker = self.source_kind != "ios"
+        if bitlocker:
+            msg = tr("This drive is locked with BitLocker. Enter its 48-digit recovery key.") + "\n\n" + tr(
+                "You can find it in your Microsoft account (aka.ms/myrecoverykey), on a printout, or in a file "
+                "saved when BitLocker was turned on. A BitLocker password also works.")
+        else:
+            msg = tr("This backup is encrypted. Enter the password that was set for it in iTunes or Finder "
+                     "('Encrypt local backup'). It is not your iPhone passcode.")
+        if wrong:
+            msg = tr("That didn't work. Check it and try again.") + "\n\n" + msg
+        v = simpledialog.askstring("Meetchi", msg, show="*", parent=self.root)
+        if not v:
+            return False
+        self.secret = v.strip() if bitlocker else v
+        return True
 
     def resume_current(self):
         title, args, admin = self.current
@@ -9020,7 +9484,7 @@ class App:
         self.pv_btn.configure(state="disabled", text="Loading\u2026")
         self.pv_job = Job([cmd, self.work, out, "--select", sel] + (self.layer_args() if cmd == "recover" else []),
                           is_device(self.work) or any(is_device(x) for x in self.also),
-                          lambda code: self.root.after(0, self.preview_done, code, out, i))
+                          lambda code: self.root.after(0, self.preview_done, code, out, i), self.secret)
 
     def preview_done(self, code, out, item):
         self.pv_btn.configure(state="normal", text="Preview")
@@ -9233,9 +9697,11 @@ def _take_worker_options(argv):
     out, i = [], 0
     while i < len(argv):
         k = argv[i]
-        if k in ("--status", "--stop-file", "--log", "--owner") and i + 1 < len(argv):
+        if k in ("--status", "--stop-file", "--log", "--owner", "--secret-file") and i + 1 < len(argv):
             v = argv[i + 1]
-            if k == "--status":
+            if k == "--secret-file":
+                RUN["secret_file"] = v
+            elif k == "--status":
                 RUN["status"] = v
             elif k == "--stop-file":
                 RUN["stop"] = v
@@ -9332,6 +9798,8 @@ def main():
     p.add_argument("--list-only", action="store_true")
     p.add_argument("--resume", action="store_true")
     p.add_argument("--select")
+    p.add_argument("--password", help="password of an encrypted backup (leave it out to be asked, so it isn't "
+                                      "shown in the process list)")
     p.set_defaults(fn=cmd_ios_backup)
 
     p = sp.add_parser("carve", help="find files by signature in raw sectors")
