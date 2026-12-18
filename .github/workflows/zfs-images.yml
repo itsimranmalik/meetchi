@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q zfsutils-linux gdisk && pip install zstandard
+        run: sudo apt-get update -q && sudo apt-get install -y -q zfsutils-linux gdisk python3-zstandard
       - name: Build ZFS pools and recover them
         run: sudo -E env "PATH=$PATH" bash tests/zfs_build.sh || true
       - name: Save results to a branch

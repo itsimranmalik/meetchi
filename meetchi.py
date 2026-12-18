@@ -5025,7 +5025,10 @@ def zfs_decompress(comp, data, lsize):
         if z is None:
             raise ValueError("this file uses zstd compression; install the 'zstandard' Python package")
         cl = be32(data, 0)
-        return z.ZstdDecompressor().decompressobj().decompress(data[8:8 + cl])[:lsize]
+        body = data[8:8 + cl]
+        if body[:4] != b"\x28\xb5\x2f\xfd":
+            body = b"\x28\xb5\x2f\xfd" + body            # OpenZFS writes zstd frames without the magic number
+        return z.ZstdDecompressor().decompressobj().decompress(body)[:lsize]
     raise ValueError("unknown ZFS compression %d" % comp)
 
 
@@ -5123,8 +5126,9 @@ class ZVdev:
         lost = None
         for i, (dev, coff, csz) in enumerate(cols):
             k = self.kids[dev]
-            if i < npar and i > 0:
-                continue                                    # only P is used for rebuilding
+            if 0 < i < npar:
+                data.append(None)                           # only P is used for rebuilding
+                continue
             if k is None:
                 if i >= npar:
                     lost = i
@@ -5646,8 +5650,8 @@ def recover_zfs(src, start, outdir, vi, a, exts, size=None, extra=()):
                     key = ("/".join(comps), sz)
                     if key in live_paths or (obj, key) in found_old or live.get(obj) == key:
                         continue
-                    if obj in live and live[obj][1] == sz:
-                        continue                          # renamed or moved, still there
+                    if obj in live and (live[obj][1] == sz or live[obj][0] == key[0]):
+                        continue                          # an earlier version of a file that is still there
                     found_old.add((obj, key))
                     cond = ofs.condition(dn, sz)
                     files.append(MacFile("Deleted", base + comps, sz, at.get("mtime") or None, cond, "object %d" % obj,
@@ -7706,7 +7710,8 @@ def cmd_version(a):
             return "no"
     print("Meetchi %s (Python %s, %s)" % (VERSION, sys.version.split()[0], sys.platform))
     print("  fast encryption (cryptography): %s" % ("yes" if have_fast_aes() else "no"))
-    print("  Zstandard (Btrfs compression):  %s" % ("yes" if _zstd_module() else "no"))
+    print("  Zstandard (Btrfs, ZFS):         %s" % ("yes" if _zstd_module() else "no"))
+    print("  fast LZ4 (ZFS):                 %s" % has("lz4.block"))
     print("  previews (Pillow):              %s" % has("PIL.ImageTk"))
     print("  window (tkinter):               %s" % has("tkinter"))
 

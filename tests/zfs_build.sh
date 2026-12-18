@@ -46,3 +46,4 @@ pool str plain $O/str.json $(img s1) $(img s2)
 test_it stripe $O/str.json $W/s1.img $W/s2.img
 
 cat $O/results.txt
+mkdir -p $O/img; for f in z1a z1b z1c z2a z2b z2c z2d t1; do gzip -1 -c $W/$f.img > $O/img/$f.img.gz; done
