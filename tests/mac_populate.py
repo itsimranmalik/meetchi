@@ -81,6 +81,11 @@ for i in range(1, 9):
     m["deleted"][rel] = make(rel, rnd.randint(20_000, 300_000))
 subprocess.run(["sync"])
 time.sleep(6)
+if os.environ.get("MEETCHI_SNAPSHOT"):
+    r = subprocess.run(["sudo", "tmutil", "localsnapshot", root], capture_output=True, text=True)
+    m["notes"].append("snapshot: %s %s" % (r.stdout.strip(), r.stderr.strip()))
+    r = subprocess.run(["tmutil", "listlocalsnapshots", root], capture_output=True, text=True)
+    m["notes"].append("list: %s %s" % (r.stdout.strip(), r.stderr.strip()))
 for rel in m["deleted"]:
     os.remove(os.path.join(root, rel))
 subprocess.run(["sync"])

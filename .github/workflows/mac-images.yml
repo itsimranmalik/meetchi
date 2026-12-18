@@ -11,7 +11,8 @@ jobs:
         run: |
           set -x
           mkdir -p work out
-          for FS in APFS JHFS+; do
+          export MEETCHI_SNAPSHOT=1
+          for FS in APFS; do
             mode=small; real="$FS"
             case "$FS" in big*) mode=big; real="${FS#big}";; esac
             tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')
@@ -39,6 +40,7 @@ jobs:
             python3 tests/mac_verify.py "out/$tag.json" "work/t-$tag" > "out/$tag-thorough-verify.txt" 2>&1 || true
             gzip -9 -c "work/$tag.img" > "out/$tag.img.gz"
           done
+          cat out/APFS.json | tail -5
           # encrypted volume next to a normal one (a container needs 512 MB per volume)
           hdiutil create -size 1100m -fs APFS -volname Plain -layout GPTSPUD -type UDIF work/enc.dmg
           hdiutil attach -nobrowse work/enc.dmg > out/enc-notes.txt
