@@ -649,6 +649,14 @@ def detect_fs(src, off, size):
     sb = src.read(off + 1024, 128)
     if len(sb) >= 58 and u16(sb, 56) == 0xEF53:
         return "ext2/3/4", off
+    for bs_try in (4096, 1024, 2048):          # main ext4 record wiped or unreadable: look for a backup copy
+        for g in (1, 3, 5):
+            bo = (g * 8 * bs_try + (1 if bs_try == 1024 else 0)) * bs_try
+            if size and bo + 1024 > size:
+                continue
+            b = src.read(off + bo, 1024)
+            if len(b) == 1024 and u16(b, 56) == 0xEF53 and (1024 << u32(b, 24)) == bs_try and u16(b, 90) == g:
+                return "ext2/3/4 (backup record)", off
     if src.read(off + 32, 4) == b"NXSB":
         return "APFS", off
     if src.read(off + 0x10040, 8) == b"_BHRfS_M":
