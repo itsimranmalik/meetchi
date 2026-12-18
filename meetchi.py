@@ -47,11 +47,13 @@ Examples (Linux / macOS)
 
 import argparse
 import csv
+import operator
 import os
 import re
 import subprocess
 import sys
 import time
+import zlib
 from collections import OrderedDict
 
 VERSION = "1.7"
@@ -618,8 +620,6 @@ ENCRYPTED_HELP = {
     "BitLocker": "BitLocker encrypted. Unlock it in Windows (it gets a drive letter), then recover from the "
                  "drive letter, e.g. \\\\.\\E: (in the window: 'Use a drive letter').",
     "LUKS": "Linux LUKS encrypted. Unlock it on Linux (cryptsetup open), then recover from /dev/mapper/NAME.",
-    "APFS": "Mac APFS. Names and folders can't be rebuilt; use the deep scan. If it is FileVault "
-            "encrypted, even the deep scan will find nothing.",
 }
 
 
@@ -645,9 +645,8 @@ def detect_fs(src, off, size):
         return "ext2/3/4", off
     if src.read(off + 32, 4) == b"NXSB":
         return "APFS", off
-    hb = src.read(off + 1024, 2)
-    if hb in (b"H+", b"HX"):
-        return "HFS+", off
+    if hfs_find(src, off) is not None:
+        return ("HFSX" if src.read(hfs_find(src, off) + 1024, 2) == b"HX" else "HFS+"), off
     if size and size > 1024:                   # damaged NTFS boot sector: try the backup copy
         for back in (off + size - 512, off + size - 4096):
             if ntfs_boot_ok(src.read(back, 512)):
@@ -2236,6 +2235,992 @@ def recover_fat(src, fs, outdir, vi, a, exts):
     return saver
 
 
+# --------------------------------------------------------------------------
+# Mac drives: APFS (macOS 10.13 and later, Time Machine on macOS 11+) and HFS+
+# --------------------------------------------------------------------------
+
+MAC_EPOCH = 2082844800          # seconds between 1904-01-01 and 1970-01-01
+
+
+class MacFile:
+    """One file found on a Mac volume, ready for recover_listing()."""
+    __slots__ = ("comps", "size", "mtime", "deleted", "cond", "src_id", "write", "top")
+
+    def __init__(self, top, comps, size, mtime, cond, src_id, write, deleted=False):
+        self.top, self.comps, self.size, self.mtime = top, comps, size, mtime
+        self.cond, self.src_id, self.write, self.deleted = cond, src_id, write, deleted
+
+
+def recover_listing(src, files, outdir, vi, a, exts, counts=None):
+    """Shared filter, progress and saving for file systems that list MacFile objects."""
+    saver = Saver(os.path.join(outdir, "Volume%d" % vi), os.path.join(outdir, "Volume%d_report.csv" % vi),
+                  a.list_only, src, a.resume)
+    todo = []
+    for mf in files:
+        if (a.deleted_only and not mf.deleted) or (a.existing_only and mf.deleted):
+            continue
+        name = mf.comps[-1]
+        if exts is not None and os.path.splitext(name)[1].lower().lstrip(".") not in exts:
+            continue
+        full = "/".join(mf.comps)
+        if a.contains and a.contains.lower() not in full.lower():
+            continue
+        if a.min_size and mf.size < a.min_size:
+            continue
+        if not selected(mf.top + "/" + full):
+            continue
+        todo.append(mf)
+    total = sum(f.size for f in todo)
+    if counts:
+        print("  " + counts + "; %d selected (%s)" % (len(todo), human(total)))
+    else:
+        print("  %d files (%s)" % (len(todo), human(total)))
+    prog = Progress("Recovering   ", total or 1)
+    done = 0
+    for mf in todo:
+        saver.save(mf.top.split("/") + mf.comps, mf.size, mf.mtime, mf.cond, mf.src_id, mf.write)
+        done += mf.size
+        prog.show(done, mf.comps[-1][:40])
+    prog.show(done, "", force=True)
+    prog.done()
+    saver.close()
+    if saver.skipped:
+        print("  %d files were already recovered by an earlier run and were skipped" % saver.skipped)
+    print("  report: %s" % os.path.join(outdir, "Volume%d_report.csv" % vi))
+    return saver
+
+
+def _copy_span(src, f, off, n, chunk=4 << 20):
+    while n > 0:
+        check_stop()
+        k = min(chunk, n)
+        f.write(src.read(off, k))
+        off += k
+        n -= k
+
+
+def _zero_fill(f, n):
+    z = bytes(min(n, 4 << 20))
+    while n > 0:
+        k = min(len(z), n)
+        f.write(z[:k])
+        n -= k
+
+
+class _Intervals:
+    """Sorted block ranges, for 'is this block used by a live file?' checks."""
+
+    def __init__(self, ranges):
+        import bisect
+        self._b = bisect
+        merged = []
+        for s, e in sorted(r for r in ranges if r[1] > r[0]):
+            if merged and s <= merged[-1][1]:
+                merged[-1][1] = max(merged[-1][1], e)
+            else:
+                merged.append([s, e])
+        self.starts = [m[0] for m in merged]
+        self.ends = [m[1] for m in merged]
+
+    def overlap(self, s, e):
+        """How many blocks of [s, e) are inside the ranges."""
+        i = self._b.bisect_right(self.starts, s) - 1
+        i = max(i, 0)
+        n = 0
+        while i < len(self.starts) and self.starts[i] < e:
+            lo, hi = max(s, self.starts[i]), min(e, self.ends[i])
+            if hi > lo:
+                n += hi - lo
+            i += 1
+        return n
+
+
+# ---- Apple file compression (decmpfs), used by both APFS and HFS+
+
+def _decmpfs_chunks(rsrc):
+    """Zlib-compressed resource fork (decmpfs type 4): list of 64 KiB blocks."""
+    off = be32(rsrc, 0)
+    count = u32(rsrc, off + 4)
+    table = off + 8
+    out = []
+    for i in range(count):
+        o, n = u32(rsrc, table + 8 * i), u32(rsrc, table + 8 * i + 4)
+        out.append(rsrc[off + 4 + o:off + 4 + o + n])
+    return out
+
+
+def _zlib_block(b):
+    if not b:
+        return b""
+    if (b[0] & 0x0F) == 0x0F:
+        return b[1:]
+    return zlib.decompress(b)
+
+
+def decmpfs_decode(hdr, rsrc_reader):
+    """Returns (data, None) or (None, reason). hdr is the com.apple.decmpfs attribute."""
+    if len(hdr) < 16 or hdr[:4] != b"fpmc":
+        return None, "Apple compressed file with an unreadable header"
+    kind, size = u32(hdr, 4), u64(hdr, 8)
+    try:
+        if kind == 1:
+            data = hdr[16:16 + size]
+        elif kind == 3:
+            data = _zlib_block(hdr[16:])
+        elif kind == 4:
+            data = b"".join(_zlib_block(c) for c in _decmpfs_chunks(rsrc_reader()))
+        else:
+            names = {7: "LZVN", 8: "LZVN", 11: "LZFSE", 12: "LZFSE", 5: "sparse", 9: "raw", 10: "raw"}
+            if kind in (9, 10):          # stored uncompressed, inline or in the resource fork
+                raw = hdr[16:] if kind == 9 else rsrc_reader()
+                if kind == 10:
+                    raw = b"".join(c[1:] if c[:1] == b"\xff" else c for c in _decmpfs_chunks(raw))
+                return raw[:size], None
+            return None, "Apple %s compressed file (this compression isn't supported yet)" % names.get(kind, "type %d" % kind)
+    except (zlib.error, IndexError, ValueError) as e:
+        return None, "Apple compressed file could not be decompressed (%s)" % e
+    return data[:size], None
+
+
+# ---- APFS
+
+APFS_ROLES = {0: "", 1: "System", 2: "User", 4: "Recovery", 8: "VM", 0x10: "Preboot", 0x20: "Installer",
+              0x40: "Data", 0x80: "Baseband", 0xC0: "Update", 0x100: "xART", 0x140: "Hardware",
+              0x180: "Backup", 0x200: "Enterprise", 0x280: "Prelogin"}
+APFS_SKIP_ROLES = {1, 4, 8, 0x10, 0x20, 0x80, 0xC0, 0x100, 0x140, 0x280}
+
+
+def fletcher64_ok(block):
+    import array
+    w = array.array("I")
+    w.frombytes(block[8:len(block) - (len(block) % 4)])
+    if sys.byteorder == "big":
+        w.byteswap()
+    n = len(w)
+    m = 0xFFFFFFFF
+    s1 = sum(w) % m
+    s2 = sum(map(operator.mul, range(n, 0, -1), w)) % m
+    c1 = m - ((s1 + s2) % m)
+    c2 = m - ((s1 + c1) % m)
+    return ((c2 << 32) | c1) == u64(block, 0)
+
+
+def apfs_xfields(b, o):
+    out = {}
+    if o + 4 > len(b):
+        return out
+    n = u16(b, o)
+    hdr, data = o + 4, o + 4 + 4 * n
+    for i in range(n):
+        if hdr + 4 * i + 4 > len(b):
+            break
+        typ, sz = b[hdr + 4 * i], u16(b, hdr + 4 * i + 2)
+        out[typ] = b[data:data + sz]
+        data += (sz + 7) & ~7
+    return out
+
+
+class ApfsTable:
+    """The records of one file system tree (or of many old tree nodes merged)."""
+
+    def __init__(self):
+        self.inodes = {}      # id -> [parent, private_id, mtime, mode, size, name, bsd_flags, xid]
+        self.drecs = {}       # (parent, name) -> (file_id, type, xid)
+        self.ext = {}         # stream id -> {logical: (length, phys)}
+        self.xattr = {}       # (inode, name) -> ("inline", bytes) or ("stream", stream id, size)
+
+    def add(self, k, v, hashed, xid=0):
+        if len(k) < 8:
+            return
+        hdr = u64(k, 0)
+        oid, typ = hdr & 0x0FFFFFFFFFFFFFFF, hdr >> 60
+        if typ == 3 and len(v) >= 92:
+            old = self.inodes.get(oid)
+            if old and old[7] > xid:
+                return
+            xf = apfs_xfields(v, 92)
+            name = xf.get(4, b"").split(b"\0")[0].decode("utf-8", "replace")
+            size = u64(xf[8], 0) if 8 in xf and len(xf[8]) >= 8 else 0
+            self.inodes[oid] = [u64(v, 0), u64(v, 8), u64(v, 24) // 1000000000, u16(v, 80), size, name,
+                                u32(v, 68), xid]
+        elif typ == 9:
+            if hashed:
+                nl = u32(k, 8) & 0x3FF
+                name = k[12:12 + nl]
+            else:
+                nl = u16(k, 8)
+                name = k[10:10 + nl]
+            name = name.split(b"\0")[0].decode("utf-8", "replace")
+            if len(v) < 18:
+                return
+            key = (oid, name)
+            old = self.drecs.get(key)
+            if old and old[2] > xid:
+                return
+            self.drecs[key] = (u64(v, 0), u16(v, 16) & 0xF, xid)
+        elif typ == 8 and len(k) >= 16 and len(v) >= 16:
+            d = self.ext.setdefault(oid, {})
+            logical = u64(k, 8)
+            if logical not in d or xid >= d[logical][2]:
+                d[logical] = (u64(v, 0) & 0x00FFFFFFFFFFFFFF, u64(v, 8), xid)
+        elif typ == 4 and len(k) >= 10 and len(v) >= 4:
+            nl = u16(k, 8)
+            name = k[10:10 + nl].split(b"\0")[0]
+            if name not in (b"com.apple.decmpfs", b"com.apple.ResourceFork"):
+                return
+            flags, dl = u16(v, 0), u16(v, 2)
+            if flags & 2:
+                self.xattr[(oid, name)] = ("inline", v[4:4 + dl])
+            elif flags & 1 and len(v) >= 20:
+                self.xattr[(oid, name)] = ("stream", u64(v, 4), u64(v, 12))
+
+
+class APFS:
+    def __init__(self, src, start):
+        self.src, self.start = src, start
+        b0 = src.read(start, 4096)
+        if b0[32:36] != b"NXSB":
+            raise ValueError("not an APFS container")
+        self.bs = u32(b0, 36)
+        if self.bs not in (4096, 8192, 16384, 32768, 65536):
+            raise ValueError("unusual APFS block size %d" % self.bs)
+        self.blocks = u64(b0, 40)
+        self.vol_size = self.bs * self.blocks
+        self.bad = 0
+        self.checkpoints = self._superblocks()
+        if not self.checkpoints:
+            raise ValueError("no undamaged APFS container superblock")
+        self.nx = self.checkpoints[0]
+        self.xid = u64(self.nx, 16)
+        self.kind = "APFS"
+
+    def read_block(self, n, count=1):
+        return self.src.read(self.start + n * self.bs, self.bs * count)
+
+    def obj(self, paddr):
+        if not paddr or paddr >= self.blocks:
+            return None
+        b = self.read_block(paddr)
+        if len(b) < self.bs or not fletcher64_ok(b):
+            self.bad += 1
+            return None
+        return b
+
+    def _superblocks(self):
+        found = {}
+        b = self.obj(0)
+        if b is not None and b[32:36] == b"NXSB":
+            found[u64(b, 16)] = b
+        nx = b or self.read_block(0)
+        base, count = u64(nx, 112), u32(nx, 104)
+        if not base >> 63 and 0 < count < 1 << 16:
+            data = self.read_block(base, count)
+            for i in range(count):
+                blk = data[i * self.bs:(i + 1) * self.bs]
+                if blk[32:36] == b"NXSB" and len(blk) == self.bs and fletcher64_ok(blk):
+                    found[u64(blk, 16)] = blk
+        return [found[x] for x in sorted(found, reverse=True)]
+
+    # B-trees
+    def node_records(self, node, fixed=None):
+        flags, n = u16(node, 32), u32(node, 36)
+        toff, tlen = u16(node, 40), u16(node, 42)
+        root, leaf, isfixed = flags & 1, flags & 2, flags & 4
+        ns = len(node)
+        toc = 56 + toff
+        kstart = toc + tlen
+        vend = ns - (40 if root else 0)
+        if isfixed:
+            ksz, vsz = fixed or (16, 16)
+            if root:
+                ksz, vsz = u32(node, ns - 32) or ksz, u32(node, ns - 28) or vsz
+        for i in range(n):
+            if isfixed:
+                e = toc + 4 * i
+                ko, vo = u16(node, e), u16(node, e + 2)
+                kl, vl = ksz, (vsz if leaf else 8)
+            else:
+                e = toc + 8 * i
+                ko, kl, vo, vl = u16(node, e), u16(node, e + 2), u16(node, e + 4), u16(node, e + 6)
+            if vo == 0xFFFF or e + 4 > ns:
+                continue
+            k = node[kstart + ko:kstart + ko + kl]
+            v = node[vend - vo:vend - vo + vl]
+            yield k, v, bool(leaf)
+
+    def btree(self, root_paddr, resolve=None, fixed=None, seen=None):
+        """Leaf records. Nodes already in 'seen' are skipped, so an older tree that shares most of its
+        nodes with the current one (APFS copies on write) only costs the nodes that differ."""
+        stack = [root_paddr]
+        seen = set() if seen is None else seen
+        while stack:
+            p = stack.pop()
+            if not p or p in seen:
+                continue
+            seen.add(p)
+            node = self.obj(p)
+            if node is None:
+                continue
+            for k, v, leaf in self.node_records(node, fixed):
+                if leaf:
+                    yield k, v
+                elif len(v) >= 8:
+                    c = u64(v, 0)
+                    stack.append(resolve(c) if resolve else c)
+            check_stop()
+
+    def omap(self, omap_paddr):
+        """Object map: virtual id -> [(xid, block)], newest first."""
+        om = self.obj(omap_paddr)
+        m = {}
+        if om is None:
+            return m
+        for k, v in self.btree(u64(om, 48), fixed=(16, 16)):
+            if len(k) < 16 or len(v) < 16 or u32(v, 0) & 1:
+                continue
+            m.setdefault(u64(k, 0), []).append((u64(k, 8), u64(v, 8)))
+        for lst in m.values():
+            lst.sort(reverse=True)
+        return m
+
+    @staticmethod
+    def resolver(m, maxxid=None):
+        def r(oid):
+            for x, p in m.get(oid, ()):
+                if maxxid is None or x <= maxxid:
+                    return p
+            return None
+        return r
+
+    def volumes(self, nx=None):
+        nx = nx or self.nx
+        r = self.resolver(self.omap(u64(nx, 160)), u64(nx, 16))
+        out = []
+        for i in range(min(u32(nx, 180), 100)):
+            oid = u64(nx, 184 + 8 * i)
+            if not oid:
+                continue
+            sb = self.obj(r(oid))
+            if sb is not None and sb[32:36] == b"APSB":
+                out.append(ApfsVolume(self, sb, i))
+        return out
+
+
+class ApfsVolume:
+    def __init__(self, c, sb, index):
+        self.c, self.sb, self.index = c, sb, index
+        self.name = sb[704:960].split(b"\0")[0].decode("utf-8", "replace")
+        self.role = u16(sb, 964)
+        self.encrypted = not (u64(sb, 264) & 1)
+        incompat = u64(sb, 56)
+        self.hashed = bool(incompat & 9)
+        self.sealed = bool(incompat & 0x20)
+        self.xid = u64(sb, 16)
+        self.used = u64(sb, 88) * c.bs
+        self.files_count = u64(sb, 184)
+        self._omap = None
+
+    @property
+    def role_name(self):
+        return APFS_ROLES.get(self.role, "role %d" % self.role)
+
+    def omap(self):
+        if self._omap is None:
+            self._omap = self.c.omap(u64(self.sb, 128))
+        return self._omap
+
+    def table(self, sb=None, maxxid=None, seen=None):
+        sb = sb or self.sb
+        r = self.c.resolver(self.omap(), maxxid)
+        t = ApfsTable()
+        root = r(u64(sb, 136))
+        for k, v in self.c.btree(root, r, seen=seen):
+            t.add(k, v, self.hashed)
+        if self.sealed:                         # sealed volumes keep file extents in a separate tree
+            for k, v in self.c.btree(u64(sb, 1032)):
+                if len(k) >= 16 and len(v) >= 16:
+                    t.ext.setdefault(u64(k, 0), {})[u64(k, 8)] = (u64(v, 0) & 0x00FFFFFFFFFFFFFF, u64(v, 8), 0)
+        return t
+
+    def snapshots(self):
+        out = []
+        for k, v in self.c.btree(u64(self.sb, 152)):
+            if len(k) >= 8 and u64(k, 0) >> 60 == 1 and len(v) >= 50:
+                xid = u64(k, 0) & 0x0FFFFFFFFFFFFFFF
+                nl = u16(v, 48)
+                name = v[50:50 + nl].split(b"\0")[0].decode("utf-8", "replace")
+                out.append({"xid": xid, "sblock": u64(v, 8), "time": u64(v, 16) // 1000000000, "name": name})
+        out.sort(key=lambda s: s["xid"], reverse=True)
+        return out
+
+    def older_tables(self, seen):
+        """File trees from older checkpoints still on the drive (recently deleted files live there)."""
+        for nx in self.c.checkpoints[1:]:
+            try:
+                for v in self.c.volumes(nx):
+                    if v.index == self.index and v.xid < self.xid:
+                        yield "checkpoint %d" % v.xid, v.table(seen=seen), None
+            except Exception:
+                continue
+
+
+def apfs_paths(tables):
+    """Directory id -> (parent id, name), from every table given (newest first wins)."""
+    dirs = {}
+    for t in tables:
+        for (parent, name), (fid, typ, _x) in t.drecs.items():
+            if typ == 4 and fid not in dirs:
+                dirs[fid] = (parent, name)
+        for oid, ino in t.inodes.items():
+            if (ino[3] & 0o170000) == 0o040000 and oid not in dirs and ino[5]:
+                dirs[oid] = (ino[0], ino[5])
+    return dirs
+
+
+def apfs_path(dirs, parent):
+    comps, seen = [], set()
+    while parent not in (1, 2):
+        if parent in seen or parent not in dirs or len(comps) > 255:
+            return ["Lost folders", "folder %d" % parent] + comps[::-1]
+        seen.add(parent)
+        parent, name = dirs[parent]
+        comps.append(safe_name(name))
+    return comps[::-1]
+
+
+class ApfsReader:
+    """Turns ApfsTable records into MacFile objects with writers."""
+
+    def __init__(self, c):
+        self.c = c
+
+    def stream(self, t, sid, size, f):
+        ext = t.ext.get(sid, {})
+        pos = 0
+        for logical in sorted(ext):
+            if logical >= size:
+                break
+            ln, phys = ext[logical][0], ext[logical][1]
+            if logical > pos:
+                _zero_fill(f, logical - pos)
+                pos = logical
+            n = min(ln, size - pos) if logical == pos else 0
+            if n <= 0:
+                continue
+            if phys:
+                _copy_span(self.c.src, f, self.c.start + phys * self.c.bs + (pos - logical), n)
+            else:
+                _zero_fill(f, n)
+            pos += n
+        if pos < size:
+            _zero_fill(f, size - pos)
+
+    def blocks_of(self, t, sid):
+        return [(e[1], e[1] + (e[0] + self.c.bs - 1) // self.c.bs) for e in t.ext.get(sid, {}).values() if e[1]]
+
+    def xattr_bytes(self, t, oid, name, limit=1 << 30):
+        x = t.xattr.get((oid, name))
+        if not x:
+            return b""
+        if x[0] == "inline":
+            return x[1]
+        col = _Collector()
+        self.stream(t, x[1], min(x[2], limit), col)
+        return col.data()
+
+    def files(self, t, dirs, top, keep=None, cond_fn=None, deleted=False):
+        out = []
+        for oid, ino in t.inodes.items():
+            if keep is not None and not keep(oid):
+                continue
+            mode = ino[3]
+            if (mode & 0o170000) != 0o100000:
+                continue
+            parent, priv, mtime, _m, size, name, bsd, _x = ino
+            if not name:
+                name = "file %d" % oid
+            comps = apfs_path(dirs, parent) + [safe_name(name)]
+            compressed = bsd & 0x20
+            hdr = None
+            if compressed:
+                hdr = self.xattr_bytes(t, oid, b"com.apple.decmpfs")
+                if len(hdr) >= 16 and hdr[:4] == b"fpmc":
+                    size = u64(hdr, 8)
+            cond = cond_fn(t, priv) if cond_fn else "good"
+
+            def write(f, t=t, oid=oid, priv=priv, size=size, hdr=hdr):
+                if hdr:
+                    data, why = decmpfs_decode(hdr, lambda: self.xattr_bytes(t, oid, b"com.apple.ResourceFork"))
+                    if data is None:
+                        raise ValueError(why)
+                    f.write(data)
+                else:
+                    self.stream(t, priv, size, f)
+            out.append(MacFile(top, comps, size, mtime, cond, "inode %d" % oid, write, deleted))
+        # hard links: extra names pointing at the same file
+        names = {}
+        for (parent, name), (fid, typ, _x) in t.drecs.items():
+            if typ == 8:
+                names.setdefault(fid, []).append((parent, name))
+        by_id = {}
+        for mf in out:
+            by_id[int(mf.src_id.split()[1])] = mf
+        extra = []
+        for fid, lst in names.items():
+            mf = by_id.get(fid)
+            if mf is None or len(lst) < 2:
+                continue
+            for parent, name in lst:
+                comps = apfs_path(dirs, parent) + [safe_name(name)]
+                if comps != mf.comps:
+                    extra.append(MacFile(top, comps, mf.size, mf.mtime, mf.cond, mf.src_id, mf.write, deleted))
+        return out + extra
+
+
+def apfs_deep_tables(c, hashed=True, progress=True):
+    """Every file system tree leaf node still on the drive, for deleted files and damaged containers."""
+    import re
+    pat = re.compile(rb"[\x02\x03]\x00\x00\x00\x0e\x00\x00\x00")
+    t = ApfsTable()
+    chunk = max(c.bs, 8 << 20) // c.bs * c.bs
+    total = c.blocks * c.bs
+    prog = Progress("Searching    ", total) if progress else None
+    pos = 0
+    nodes = 0
+    while pos < total:
+        check_stop()
+        data = c.src.read(c.start + pos, min(chunk, total - pos))
+        for m in pat.finditer(data):
+            o = m.start() - 24
+            if o < 0 or o % c.bs:
+                continue
+            node = data[o:o + c.bs]
+            if len(node) < c.bs or u16(node, 34) != 0 or not (u16(node, 32) & 2) or not fletcher64_ok(node):
+                continue
+            nodes += 1
+            xid = u64(node, 16)
+            for k, v, leaf in c.node_records(node):
+                t.add(k, v, hashed, xid)
+        pos += len(data) or chunk
+        if prog:
+            prog.show(pos, "%d old folder records" % nodes)
+    if prog:
+        prog.show(total, "", force=True)
+        prog.done()
+    return t
+
+
+def recover_apfs(src, start, outdir, vi, a, exts):
+    try:
+        c = APFS(src, start)
+    except ValueError as e:
+        print("  cannot open APFS: %s" % e)
+        return vi, []
+    savers = []
+    vols = c.volumes()
+    print("  APFS container, block %d bytes, %s, %d volume(s)%s" % (
+        c.bs, human(c.vol_size), len(vols), "" if vols else " readable"))
+    reader = ApfsReader(c)
+    deep = None
+    if getattr(a, "thorough", False) or not vols:
+        print("  Searching the whole container for old folder records (this reads every block)...")
+        deep = apfs_deep_tables(c, hashed=all(v.hashed for v in vols) if vols else True)
+    if not vols and deep is not None:
+        print("  The container's index is damaged. Rebuilding from the folder records found.")
+        dirs = apfs_paths([deep])
+        files = reader.files(deep, dirs, "Found")
+        vi += 1
+        savers.append(recover_listing(src, files, outdir, vi, a, exts))
+        return vi, savers
+    users = [v for v in vols if a.include_system or v.role not in APFS_SKIP_ROLES]
+    for v in vols:
+        if v not in users:
+            print("  skipping volume '%s' (%s, macOS system files)" % (v.name, v.role_name))
+    for v in users:
+        vi += 1
+        print("\nVolume %d: APFS '%s'%s, %s used" % (vi, v.name, (" (%s)" % v.role_name) if v.role_name else "",
+                                                     human(v.used)))
+        if v.encrypted:
+            print("  This volume is encrypted with FileVault. Unlock it on a Mac, then recover from the unlocked "
+                  "disk, or use Disk Utility to copy the files off.")
+            continue
+        seen = set()
+        live = v.table(seen=seen)
+        live_blocks = _Intervals([b for sid in live.ext for b in reader.blocks_of(live, sid)])
+
+        def cond_for(t, sid, live_blocks=live_blocks):
+            blocks = reader.blocks_of(t, sid)
+            n = sum(e - s for s, e in blocks)
+            if not n:
+                return "good"
+            used = sum(live_blocks.overlap(s, e) for s, e in blocks)
+            if not used:
+                return "good"
+            return "possibly overwritten %d%%" % (100 * used // n)
+        others = []                     # (top, table, cond function)
+        snaps = v.snapshots()
+        for s in snaps:
+            ssb = c.obj(s["sblock"])
+            if ssb is None or ssb[32:36] != b"APSB":
+                continue
+            try:
+                others.append(("Snapshots/" + safe_name(s["name"] or "snapshot %d" % s["xid"]),
+                               v.table(ssb, s["xid"], seen=seen), lambda t, sid: "good"))
+            except Exception:
+                continue
+        for label, t, _ in v.older_tables(seen):
+            others.append(("Deleted", t, cond_for))
+        if deep is not None:
+            others.append(("Deleted", deep, cond_for))
+        dirs = apfs_paths([live] + [t for _, t, _f in others])
+        files = reader.files(live, dirs, "Existing")
+        seen = set(live.inodes)
+        n_live = len(files)
+        n_old = 0
+        snap_n = 0
+        for top, t, cf in others:
+            fresh = [oid for oid in t.inodes if oid not in seen]
+            if not fresh:
+                continue
+            fs_ = set(fresh)
+            extra = reader.files(t, dirs, top, keep=fs_.__contains__, cond_fn=cf, deleted=True)
+            seen.update(fresh)
+            files += extra
+            if top.startswith("Snapshots"):
+                snap_n += len(extra)
+            else:
+                n_old += len(extra)
+        msg = "%d existing files, %d deleted files found" % (n_live, n_old)
+        if snaps:
+            msg += ", %d more in %d snapshot(s)" % (snap_n, len(snaps))
+        savers.append(recover_listing(src, files, outdir, vi, a, exts, counts=msg))
+    return vi, savers
+
+
+# ---- HFS+ (Macs before 2017, Time Machine disks before macOS 11, many old external drives)
+
+def hfs_find(src, off):
+    """Offset of the HFS+ volume, also inside an old HFS wrapper. None if none."""
+    h = src.read(off + 1024, 512)
+    if h[:2] in (b"H+", b"HX"):
+        return off
+    if h[:2] == b"BD" and h[124:126] in (b"H+", b"HX"):
+        blk = be32(h, 20)
+        first = be16(h, 28)
+        return off + first * 512 + be16(h, 126) * blk
+    return None
+
+
+class HFSPlus:
+    def __init__(self, src, start):
+        base = hfs_find(src, start)
+        if base is None:
+            raise ValueError("not an HFS+ volume")
+        self.src, self.start = src, base
+        h = src.read(base + 1024, 512)
+        self.h = h
+        self.bs = be32(h, 40)
+        if self.bs < 512 or self.bs & (self.bs - 1):
+            raise ValueError("bad HFS+ block size")
+        self.blocks = be32(h, 44)
+        self.vol_size = self.bs * self.blocks
+        self.kind = "HFSX" if h[:2] == b"HX" else "HFS+"
+        self.journal = be32(h, 4) & 0x2000
+        self.overflow = {}           # (fileID, fork) -> extra extents
+        self.ext_fork = self.fork(h, 192)
+        self.cat_fork = self.fork(h, 272)
+        self.attr_fork = self.fork(h, 352)
+        self.alloc_fork = self.fork(h, 112)
+        self._load_overflow()
+        self.cat_fork = (self.cat_fork[0], self.cat_fork[1] + self.overflow.get((4, 0), []))
+        self.attr_fork = (self.attr_fork[0], self.attr_fork[1] + self.overflow.get((8, 0), []))
+        self._bitmap = None
+
+    @staticmethod
+    def fork(b, o):
+        size = be64(b, o)
+        ext = [(be32(b, o + 16 + 8 * i), be32(b, o + 20 + 8 * i)) for i in range(8)]
+        return size, [e for e in ext if e[1]]
+
+    def read_fork(self, fork, limit=None):
+        col = _Collector()
+        self.write_fork(fork, col, limit)
+        return col.data()
+
+    def write_fork(self, fork, f, limit=None):
+        size, ext = fork
+        if limit is not None:
+            size = min(size, limit)
+        left = size
+        for s, n in ext:
+            if left <= 0:
+                break
+            k = min(left, n * self.bs)
+            _copy_span(self.src, f, self.start + s * self.bs, k)
+            left -= k
+        if left > 0:
+            _zero_fill(f, left)
+
+    def btree_nodes(self, fork):
+        """(node size, list of nodes) for a B-tree file, read whole."""
+        data = self.read_fork(fork)
+        if len(data) < 512:
+            return 0, b""
+        ns = be16(data, 14 + 18)
+        if ns < 512 or ns & (ns - 1):
+            return 0, b""
+        return ns, data
+
+    @staticmethod
+    def node_records(node):
+        n = be16(node, 10)
+        ns = len(node)
+        offs = [be16(node, ns - 2 * (i + 1)) for i in range(n + 1)]
+        for i in range(n):
+            a_, b_ = offs[i], offs[i + 1]
+            if 14 <= a_ < b_ <= ns:
+                yield node[a_:b_]
+
+    def leaf_records(self, data, ns, all_nodes=False):
+        """Leaf records of the tree. all_nodes also reads unused nodes (old records of deleted files)."""
+        first = be32(data, 14 + 10)
+        count = len(data) // ns
+        seen = set()
+        node = first
+        while node and node < count and node not in seen:
+            seen.add(node)
+            nd = data[node * ns:(node + 1) * ns]
+            if nd[8:9] == b"\xff":
+                for r in self.node_records(nd):
+                    yield r, True
+            node = be32(nd, 0)
+        if all_nodes:
+            for i in range(1, count):
+                if i in seen:
+                    continue
+                nd = data[i * ns:(i + 1) * ns]
+                if nd[8:9] == b"\xff" and 0 < be16(nd, 10) < ns // 8:
+                    for r in self.node_records(nd):
+                        yield r, False
+
+    def _load_overflow(self):
+        ns, data = self.btree_nodes(self.ext_fork)
+        if not ns:
+            return
+        for r, _live in self.leaf_records(data, ns):
+            if len(r) < 12 + 64:
+                continue
+            kl = be16(r, 0)
+            fork, fid, startb = r[2], be32(r, 4), be32(r, 8)
+            body = r[2 + kl:]
+            ext = [(be32(body, 8 * i), be32(body, 8 * i + 4)) for i in range(8) if len(body) >= 8 * i + 8]
+            self.overflow.setdefault((fid, fork), []).append((startb, [e for e in ext if e[1]]))
+        for k, lst in self.overflow.items():
+            lst.sort()
+            self.overflow[k] = [e for _s, ex in lst for e in ex]
+
+    def allocated(self, block):
+        if self._bitmap is None:
+            self._bitmap = self.read_fork(self.alloc_fork)
+        i = block >> 3
+        return i < len(self._bitmap) and bool(self._bitmap[i] & (0x80 >> (block & 7)))
+
+    def journal_nodes(self, ns):
+        """Catalog-sized blocks in the journal: older copies of catalog nodes."""
+        if not self.journal:
+            return
+        jib = be32(self.h, 12)
+        info = self.src.read(self.start + jib * self.bs, 512)
+        joff, jsize = be64(info, 36), be64(info, 44)
+        if not jsize or jsize > 1 << 31:
+            return
+        if be32(info, 0) & 1:            # journal on another device
+            return
+        piece = 8 << 20
+        pos = 0
+        while pos < jsize:
+            check_stop()
+            data = self.src.read(self.start + joff + pos, min(piece + ns, jsize - pos))
+            for o in range(0, min(piece, len(data) - ns + 1), 512):
+                if data[o + 8] != 0xFF or data[o + 9] != 1:
+                    continue
+                nd = data[o:o + ns]
+                n = be16(nd, 10)
+                if not 0 < n < ns // 8 or be16(nd, ns - 2) != 14:
+                    continue
+                yield nd
+            pos += piece
+
+    def catalog(self, deep=True):
+        """Live and old catalog records: (records dict by CNID, live set)."""
+        ns, data = self.btree_nodes(self.cat_fork)
+        if not ns:
+            raise ValueError("catalog unreadable")
+        recs = {}                    # cnid -> (parent, name, type, record, live)
+        next_id = be32(self.h, 64) or 1 << 32
+        threads = {}
+        live_ids = set()
+
+        def take(r, live):
+            if len(r) < 8:
+                return
+            kl = be16(r, 0)
+            if kl < 6 or 2 + kl + 2 > len(r):
+                return
+            parent = be32(r, 2)
+            nl = be16(r, 6)
+            if 8 + 2 * nl > 2 + kl:
+                return
+            try:
+                name = r[8:8 + 2 * nl].decode("utf-16-be")
+            except UnicodeDecodeError:
+                return
+            body = r[2 + kl:]
+            typ = be16(body, 0) if len(body) >= 2 else 0
+            if typ in (1, 2) and len(body) >= (248 if typ == 2 else 88):
+                cnid = be32(body, 8)
+                if not 16 <= cnid < next_id:
+                    return
+                if live:
+                    live_ids.add(cnid)
+                old = recs.get(cnid)
+                if old is None or (live and not old[4]):
+                    recs[cnid] = (parent, name, typ, body, live)
+            elif typ in (3, 4) and live:
+                threads[parent] = True
+        for r, live in self.leaf_records(data, ns, all_nodes=deep):
+            take(r, live)
+        if deep:
+            for nd in self.journal_nodes(ns):
+                for r in self.node_records(nd):
+                    take(r, False)
+        return recs, live_ids
+
+    def attributes(self):
+        """fileID -> {name: ("inline", bytes) or ("fork", forkdata)} for decmpfs."""
+        out = {}
+        if not self.attr_fork[0]:
+            return out
+        ns, data = self.btree_nodes(self.attr_fork)
+        if not ns:
+            return out
+        for r, _live in self.leaf_records(data, ns):
+            if len(r) < 16:
+                continue
+            kl = be16(r, 0)
+            fid = be32(r, 4)
+            nl = be16(r, 12)
+            try:
+                name = r[14:14 + 2 * nl].decode("utf-16-be")
+            except UnicodeDecodeError:
+                continue
+            if name != "com.apple.decmpfs":
+                continue
+            body = r[2 + kl:]
+            if len(body) >= 16 and be32(body, 0) == 0x10:
+                out[fid] = body[16:16 + be32(body, 12)]
+        return out
+
+
+def recover_hfs(src, start, outdir, vi, a, exts):
+    try:
+        fs = HFSPlus(src, start)
+    except ValueError as e:
+        print("  cannot open HFS+: %s" % e)
+        return vi, []
+    vi += 1
+    print("\nVolume %d: %s, block %d bytes, %s%s" % (vi, fs.kind, fs.bs, human(fs.vol_size),
+                                                     ", journaled" if fs.journal else ""))
+    try:
+        recs, live_ids = fs.catalog(deep=True)
+    except ValueError as e:
+        print("  cannot read the catalog: %s" % e)
+        return vi, []
+    attrs = fs.attributes()
+    dirs = {cnid: (p, n) for cnid, (p, n, typ, body, live) in recs.items() if typ == 1}
+    private = {n: cnid for cnid, (p, n, typ, body, live) in recs.items() if p == 2 and typ == 1}
+    priv_dir = private.get("\0\0\0\0HFS+ Private Data")
+    inodes = {}
+    if priv_dir:
+        for cnid, (p, n, typ, body, live) in recs.items():
+            if p == priv_dir and typ == 2 and n.startswith("iNode"):
+                inodes[n[5:]] = cnid
+
+    linked = {}                      # Time Machine folder hard links: real folder -> where it appears
+    for cnid, (p, n, typ, body, live) in recs.items():
+        if typ == 2 and live and body[48:52] == b"fdrp" and body[52:56] == b"MACS":
+            target = be32(body, 44)
+            if target not in linked or p > linked[target][0]:
+                linked[target] = (p, n)
+    dirs.update(linked)
+
+    def path(parent):
+        comps, seen = [], set()
+        while parent not in (1, 2):
+            if parent in seen or parent not in dirs or len(comps) > 255:
+                return ["Lost folders", "folder %d" % parent] + comps[::-1]
+            seen.add(parent)
+            parent, name = dirs[parent]
+            comps.append(safe_name(name.replace("/", ":")))
+        return comps[::-1]
+
+    files = []
+    n_live = n_del = 0
+    for cnid, (parent, name, typ, body, live) in recs.items():
+        if typ != 2:
+            continue
+        if parent == priv_dir or (name.startswith(".") and parent == 2 and name in (
+                ".journal", ".journal_info_block", ".HFS+ Private Directory Data\r")):
+            continue
+        if cnid in live_ids and not live:
+            continue
+        ftype, creator = body[48:52], body[52:56]
+        if ftype == b"fdrp" and creator == b"MACS":
+            continue
+        data_body = body
+        real = cnid
+        if ftype == b"hlnk" and creator == b"hfs+":
+            target = inodes.get(str(be32(body, 44)))
+            if target is None:
+                continue
+            data_body = recs[target][3]
+            real = target
+        fork = fs.fork(data_body, 88)
+        extra = fs.overflow.get((real, 0), [])
+        if extra and live:
+            fork = (fork[0], fork[1] + extra)
+        rfork = fs.fork(data_body, 168)
+        mtime = be32(data_body, 16)
+        mtime = mtime - MAC_EPOCH if mtime > MAC_EPOCH else None
+        size = fork[0]
+        hdr = attrs.get(real) if (data_body[41] & 0x20) else None    # UF_COMPRESSED in ownerFlags
+        if hdr and len(hdr) >= 16:
+            size = u64(hdr, 8)
+        if live:
+            cond = "good"
+            n_live += 1
+        else:
+            n_del += 1
+            blocks = [b for s, n in fork[1] for b in range(s, s + n)] if fork[0] < 1 << 30 else []
+            used = sum(1 for b in blocks if fs.allocated(b))
+            cond = "good" if not used else "possibly overwritten %d%%" % (100 * used // max(1, len(blocks)))
+            if fork[0] > sum(n for _s, n in fork[1]) * fs.bs:
+                cond += "; only part of the file's location is known"
+
+        def write(f, fork=fork, rfork=rfork, hdr=hdr):
+            if hdr:
+                data, why = decmpfs_decode(hdr, lambda: fs.read_fork(rfork))
+                if data is None:
+                    raise ValueError(why)
+                f.write(data)
+            else:
+                fs.write_fork(fork, f)
+        files.append(MacFile("Existing" if live else "Deleted", path(parent) + [safe_name(name.replace("/", ":"))],
+                             size, mtime, cond, "CNID %d" % cnid, write, not live))
+    return vi, [recover_listing(src, files, outdir, vi, a, exts,
+                                counts="%d existing files, %d deleted files found" % (n_live, n_del))]
+
+
 EXT_GROUPS = {
     "photos": "jpg,jpeg,png,gif,bmp,heic,heif,tif,tiff,webp,dng,cr2,cr3,nef,arw,orf,rw2,raf,srw,pef,psd",
     "videos": "mp4,mov,avi,mkv,m4v,3gp,wmv,mts,m2ts,mpg,mpeg,webm,flv,vob",
@@ -2271,8 +3256,9 @@ def cmd_recover(a):
             RUN["select"] = {line.rstrip("\n") for line in f if line.strip()}
     if a.offset is not None:
         bs = src.read(a.boot_at if a.boot_at is not None else a.offset, 512)
+        found = detect_fs(src, a.offset, 0)[0]
         kind = ("NTFS" if ntfs_boot_ok(bs) else "exFAT" if bs[3:11] == b"EXFAT   "
-                else detect_fs(src, a.offset, 0)[0] if detect_fs(src, a.offset, 0)[0].startswith("FAT") else "ext4")
+                else found if found.startswith("FAT") or found in ("APFS", "HFS+", "HFSX") else "ext4")
         vols = [{"start": a.offset, "boot": a.boot_at if a.boot_at is not None else a.offset, "fs": kind}]
     else:
         parts = find_partitions(src)
@@ -2283,7 +3269,7 @@ def cmd_recover(a):
                 vols.append(p)
             elif p["fs"].startswith("ext"):
                 ext_parts.append(p)
-            elif p["fs"].startswith(("FAT", "exFAT")):
+            elif p["fs"].startswith(("FAT", "exFAT")) or p["fs"] in ("APFS", "HFS+", "HFSX"):
                 vols.append(p)
             elif p["fs"] in ENCRYPTED_HELP:
                 print("Partition at %d (%s): %s" % (p["start"], human(p["size"]), ENCRYPTED_HELP[p["fs"]]))
@@ -2309,11 +3295,22 @@ def cmd_recover(a):
                 vols.append(v)
                 print("  found NTFS volume at offset %d (%s)" % (v["start"], human(v["size"])))
         if not vols:
-            print("No readable NTFS, FAT, exFAT or ext4 volume found. Use 'carve' (deep scan) to find files by content.")
+            print("No readable NTFS, FAT, exFAT, ext4, APFS or HFS+ volume found. Use 'carve' (deep scan) to find files by content.")
             sys.exit(3)
     exts = parse_exts(a.ext)
     grand = {"files": 0, "bytes": 0, "failed": 0}
-    for vi, v in enumerate(vols, 1):
+    vn = 0
+    for v in vols:
+        if v.get("fs") in ("APFS", "HFS+", "HFSX"):
+            fn = recover_apfs if v["fs"] == "APFS" else recover_hfs
+            vn, svs = fn(src, v["start"], a.outdir, vn, a, exts)
+            for sv in svs:
+                grand["files"] += sv.files
+                grand["bytes"] += sv.bytes
+                grand["failed"] += sv.failed
+            continue
+        vn += 1
+        vi = vn
         print("\nVolume %d at offset %d" % (vi, v["start"]))
         if v.get("fs", "").startswith(("FAT", "exFAT")):
             try:
@@ -4395,7 +5392,9 @@ TA = {
     "Checking the drive's health…": "டிரைவின் ஆரோக்கியம் சரிபார்க்கப்படுகிறது…",
     "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
     "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
-    "Health unknown": "நிலை தெரியவில்லை", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
+    "Health unknown": "நிலை தெரியவில்லை",
+    "Mac drives (APFS): read every block for more deleted files (slow)":
+        "Mac டிரைவ்கள் (APFS): மேலும் நீக்கப்பட்ட கோப்புகளுக்கு ஒவ்வொரு பகுதியையும் படி (மெதுவானது)", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
     "Copy the drive first. Meetchi has chosen 'It's slow, freezes, makes noises or shows read errors' for you on "
     "the next page.":
         "முதலில் டிரைவை நகலெடுக்கவும். அடுத்த பக்கத்தில் 'மெதுவாக இயங்குகிறது…' என்ற விருப்பத்தை Meetchi "
@@ -4638,6 +5637,7 @@ class App:
         self.behaviour = tk.StringVar(value="ok")
         self.deleted_only = tk.BooleanVar(value=False)
         self.deep = tk.BooleanVar(value=False)
+        self.thorough = tk.BooleanVar(value=False)
         self.straight = tk.BooleanVar(value=False)
         self.type_vars = {k: tk.BooleanVar(value=(k is None)) for k in
                           (None, "photos", "videos", "documents", "music", "archives", "email")}
@@ -5103,6 +6103,8 @@ class App:
         if self.source_kind != "ios":
             ttk.Checkbutton(self.adv, text="Also run a deep scan for files whose names are lost (slow; finds "
                             "photos, videos and documents by their content)", variable=self.deep).pack(anchor="w")
+            ttk.Checkbutton(self.adv, text="Mac drives (APFS): read every block for more deleted files (slow)",
+                            variable=self.thorough).pack(anchor="w")
         self.toggle_adv(initial=True)
         self.check_dest()
         self.nav_buttons(back=lambda: self.show("source"), next_text="Start scan  \u203a", next_cmd=self.start)
@@ -5169,6 +6171,8 @@ class App:
         args = ["--ext", ",".join(groups)] if groups else []
         if self.deleted_only.get() and self.source_kind != "ios":
             args.append("--deleted-only")
+        if self.thorough.get() and self.source_kind != "ios":
+            args.append("--thorough")
         return args
 
     # ---------------------------------------------------------------- running
@@ -5900,6 +6904,9 @@ def main():
     p.add_argument("--resume", action="store_true",
                    help="skip files already recovered by an earlier run (same name and size)")
     p.add_argument("--select", help="text file listing report paths to recover (one per line)")
+    p.add_argument("--thorough", action="store_true",
+                   help="Mac APFS drives: also read every block for older folder records (finds more deleted "
+                        "files and rebuilds badly damaged drives; slow)")
     p.set_defaults(fn=cmd_recover)
 
     p = sp.add_parser("ios-backup", help="get photos, WhatsApp media and files out of an iPhone/iPad backup")

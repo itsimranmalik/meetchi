@@ -1,0 +1,42 @@
+name: Mac test disks
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  make:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build APFS and HFS+ test disks, then recover them
+        run: |
+          set -x
+          mkdir -p work out
+          for FS in APFS "Case-sensitive APFS" JHFS+; do
+            tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')
+            hdiutil create -size 120m -fs "$FS" -volname MTest -layout GPTSPUD -type UDIF "work/$tag.dmg"
+            dev=$(hdiutil attach -nobrowse "work/$tag.dmg" | awk '/MTest/{print $1}' | tail -1)
+            python3 tests/mac_populate.py /Volumes/MTest "out/$tag.json" 7
+            if [ "$tag" = "APFS" ]; then
+              cont=$(diskutil info -plist /Volumes/MTest | plutil -extract APFSContainerReference raw - || true)
+              diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" || true
+              ls /Volumes
+            fi
+            hdiutil detach /Volumes/MTest || true
+            hdiutil detach "$dev" -force || true
+            for d in $(hdiutil info | awk '/\/dev\/disk/{print $1}'); do hdiutil detach "$d" -force || true; done
+            hdiutil convert "work/$tag.dmg" -format UDTO -o "work/$tag"
+            mv "work/$tag.cdr" "work/$tag.img"
+            python3 meetchi.py scan "work/$tag.img" > "out/$tag-scan.txt" 2>&1 || true
+            python3 meetchi.py recover "work/$tag.img" "work/r-$tag" > "out/$tag-recover.txt" 2>&1 || true
+            python3 tests/mac_verify.py "out/$tag.json" "work/r-$tag" > "out/$tag-verify.txt" 2>&1 || true
+            python3 meetchi.py recover "work/$tag.img" "work/t-$tag" --thorough > "out/$tag-thorough.txt" 2>&1 || true
+            python3 tests/mac_verify.py "out/$tag.json" "work/t-$tag" > "out/$tag-thorough-verify.txt" 2>&1 || true
+            gzip -9 -c "work/$tag.img" > "out/$tag.img.gz"
+          done
+          ls -la out; cat out/*verify.txt
+      - name: Save results to a branch
+        run: |
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          git checkout --orphan ci-mac-images
+          git rm -rq --cached . ; mkdir -p keep; mv out keep/
+          git add keep; git commit -qm "Mac test disks"; git push -f origin ci-mac-images
