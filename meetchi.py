@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.9"
+VERSION = "1.10"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -794,14 +794,13 @@ def cmd_scan(a):
                 pass
     if a.deep:
         print()
-        vols = deep_find_ntfs(src)
+        vols = find_lost_volumes(src, [(p["start"], p["fs"]) for p in parts if p.get("src") in (src, None)])
         for v in vols:
-            print("NTFS volume at offset %d  size %s  (found via %s boot sector at %d)" % (
-                v["start"], human(v["size"]), v["kind"], v["boot"]))
-            print("    python meetchi.py recover \"%s\" OUTDIR --offset %d --boot-at %d" % (
-                a.image, v["start"], v["boot"]))
-        if not vols:
-            print("No NTFS volumes found. Use 'carve' to pull files out by signature.")
+            print("Lost %s partition at offset %d  size %s" % (v["fs"], v["start"], human(v["size"] or 0)))
+        if vols:
+            print("\nTo recover from them: python meetchi.py recover \"%s\" OUTDIR --search-lost" % a.image)
+        else:
+            print("No lost partitions found. Use 'carve' to pull files out by their content.")
     elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS", "Btrfs", "XFS")) for p in parts):
         print("\nNo readable volume. Try 'scan --deep', or 'carve'.")
 
@@ -1320,11 +1319,25 @@ class Inode:
 
 
 class Ext4:
-    def __init__(self, src, start):
+    def __init__(self, src, start, sb_off=None):
+        """sb_off: use the superblock copy at this byte offset from the start (a backup copy)."""
         self.src, self.start = src, start
-        sb = src.read(start + 1024, 1024)
+        self.used_backup = False
+        sb = src.read(start + (sb_off or 1024), 1024)
+        if sb_off is None and (len(sb) < 1024 or u16(sb, 56) != 0xEF53):
+            for bs_try in (4096, 1024, 2048):          # main superblock damaged: try the backup copies
+                for g in (1, 3, 5, 7, 9, 25, 27):
+                    off = (g * 8 * bs_try + (1 if bs_try == 1024 else 0)) * bs_try
+                    b = src.read(start + off, 1024)
+                    if len(b) == 1024 and u16(b, 56) == 0xEF53 and (1024 << u32(b, 24)) == bs_try \
+                            and u16(b, 90) == g:
+                        sb, sb_off = b, off
+                        break
+                if sb_off:
+                    break
         if len(sb) < 1024 or u16(sb, 56) != 0xEF53:
             raise ValueError("No ext2/3/4 superblock at offset %d" % start)
+        self.used_backup = bool(sb_off and sb_off != 1024)
         self.bs = 1024 << u32(sb, 24)
         self.ipg = u32(sb, 40)
         self.isz = u16(sb, 88) if u32(sb, 76) >= 1 else 128
@@ -1337,7 +1350,8 @@ class Ext4:
         self.vol_size = blocks * self.bs
         self.label = sb[120:136].split(b"\0")[0].decode("utf-8", "replace")
         ngroups = -(-u32(sb, 0) // self.ipg)
-        gdt = src.read(start + (u32(sb, 20) + 1) * self.bs, ngroups * self.dsz)
+        gdt_block = (sb_off // self.bs + 1) if self.used_backup else (u32(sb, 20) + 1)
+        gdt = src.read(start + gdt_block * self.bs, ngroups * self.dsz)
         self.itab = []
         for g in range(ngroups):
             d = gdt[g * self.dsz:(g + 1) * self.dsz]
@@ -3031,9 +3045,9 @@ class HFSPlus:
             raise ValueError("not an HFS+ volume")
         self.src, self.start = src, base
         h = src.read(base + 1024, 512)
-        if h[:2] not in (b"H+", b"HX"):
+        self.used_backup = h[:2] not in (b"H+", b"HX")
+        if self.used_backup:
             h = src.read(base + size - 1024, 512)
-            print("  main volume header is damaged; using the backup copy")
         self.h = h
         self.bs = be32(h, 40)
         if self.bs < 512 or self.bs & (self.bs - 1):
@@ -3247,6 +3261,8 @@ def recover_hfs(src, start, outdir, vi, a, exts, size=None):
     vi += 1
     print("\nVolume %d: %s, block %d bytes, %s%s" % (vi, fs.kind, fs.bs, human(fs.vol_size),
                                                      ", journaled" if fs.journal else ""))
+    if fs.used_backup:
+        print("  main volume header is damaged; using the backup copy")
     try:
         recs, live_ids = fs.catalog(deep=True)
     except ValueError as e:
@@ -4489,9 +4505,192 @@ def recover_xfs(src, start, outdir, vi, a, exts, size=None, extra=()):
                                 counts="%d existing files found (XFS keeps no record of deleted ones)" % len(files))]
 
 
+# ---- lost partitions
+
+LOST_PATTERN = re.compile(
+    rb"NTFS    |EXFAT   |FAT32   |FAT1[26]   |NXSB|H\+\x00\x04|HX\x00\x05|_BHRfS_M|XFSB|"
+    rb"\x53\xef[\x00-\x07]\x00[\x01-\x03]\x00|\xfc\x4e\x2b\xa9\x01\x00\x00\x00|LABELONE")
+
+
+def _lost_candidates(src, tok, p, cache):
+    """(file system, start, size, boot) for a signature found at byte p, or None."""
+    def rd(off, n):
+        return src.read(off, n)
+    if tok == b"NTFS    ":
+        off = p - 3
+        if off % 512:
+            return None
+        bs = rd(off, 512)
+        if not (ntfs_boot_ok(bs) and bs[510:512] == b"\x55\xaa"):
+            return None
+        bps, tot = u16(bs, 11), u64(bs, 0x28)
+        spc = bs[13] if bs[13] <= 128 else 1 << (256 - bs[13])
+        cl = bps * spc
+        for start in (off, off - tot * bps):
+            if start >= 0 and (rd(start + u64(bs, 0x30) * cl, 4) == b"FILE" or
+                               rd(start + u64(bs, 0x38) * cl, 4) == b"FILE"):
+                return "NTFS", start, (tot + 1) * bps, off
+        return None
+    if tok in (b"EXFAT   ", b"FAT32   ", b"FAT12   ", b"FAT16   "):
+        off = p - (3 if tok == b"EXFAT   " else 82 if tok == b"FAT32   " else 54)
+        if off % 512 or off < 0:
+            return None
+        bps = u16(rd(off, 512), 11) or 512
+        back = 12 if tok == b"EXFAT   " else u16(rd(off, 512), 50) if tok == b"FAT32   " else 0
+        if back and off - back * bps >= 0 and rd(off - back * bps, 512)[3:11] == rd(off, 512)[3:11] and \
+                rd(off - back * bps, 90)[11:90] == rd(off, 90)[11:90]:
+            off -= back * bps                       # this was the backup boot sector
+        try:
+            fs = open_fat_like(src, off)
+        except (ValueError, IndexError, ZeroDivisionError):
+            return None
+        return fs.kind, off, fs.vol_size, off
+    if tok == b"NXSB":
+        off = p - 32
+        if off % 512:
+            return None
+        b = rd(off, 4096)
+        bs = u32(b, 36)
+        if u64(b, 8) != 1 or bs not in (4096, 8192, 16384, 32768, 65536) or not fletcher64_ok(rd(off, bs)):
+            return None
+        base, count = u64(b, 112), u32(b, 104)
+        starts = [off] + ([off - (base + i) * bs for i in range(count)] if not base >> 63 and count < 1 << 12 else [])
+        for s in starts:
+            if s < 0 or s in cache:
+                continue
+            cache.add(s)
+            try:
+                c = APFS(src, s)
+                if c.volumes():
+                    return "APFS", s, c.vol_size, s
+            except ValueError:
+                continue
+        return None
+    if tok in (b"H+\x00\x04", b"HX\x00\x05"):
+        if p % 512:
+            return None
+        h = rd(p, 512)
+        bsz, total = be32(h, 40), be32(h, 44)
+        if bsz < 512 or bsz & (bsz - 1) or not total:
+            return None
+        for s in (p - 1024, p + 1024 - total * bsz):
+            if s < 0:
+                continue
+            try:
+                fs = HFSPlus(src, s, total * bsz)
+                recs, live = fs.catalog(deep=False)
+                if live:
+                    return fs.kind, s, total * bsz, s
+            except (ValueError, IndexError):
+                continue
+        return None
+    if tok == b"_BHRfS_M":
+        sb = p - 0x40
+        s = sb - u64(rd(sb, 64), 0x30)
+        if s < 0 or s % 512:
+            return None
+        try:
+            fs = Btrfs(src, s)
+            if fs.roots():
+                return "Btrfs", s, fs.vol_size, s
+        except (ValueError, IndexError):
+            pass
+        return None
+    if tok == b"XFSB":
+        if p % 512:
+            return None
+        sb = rd(p, 512)
+        bs, agblocks, sect = be32(sb, 4), be32(sb, 84), be16(sb, 102) or 512
+        agf = rd(p + sect, 16)
+        seq = be32(agf, 8) if agf[:4] == b"XAGF" else 0
+        s = p - seq * agblocks * bs
+        try:
+            fs = XFS(src, s)
+            root = fs.inode(fs.rootino)
+            if root is not None and fs.listdir(root) is not None:
+                return "XFS", s, fs.vol_size, s
+        except (ValueError, IndexError):
+            pass
+        return None
+    if tok.startswith(b"\x53\xef"):
+        base = p - 56
+        if base % 512:
+            return None
+        sb = rd(base, 1024)
+        log = u32(sb, 24)
+        if log > 6:
+            return None
+        bs = 1024 << log
+        bpg, first, grp = u32(sb, 32), u32(sb, 20), u16(sb, 90)
+        if bpg != 8 * bs or first not in (0, 1):
+            return None
+        s = base - (1024 if grp == 0 else (first + grp * bpg) * bs)
+        if s < 0:
+            return None
+        try:
+            fs = Ext4(src, s, base - s)
+            root = fs.inode(2)
+            if root is not None and fs.listdir(root):
+                return "ext2/3/4", s, fs.vol_size, s
+        except (ValueError, IndexError, KeyError, AttributeError):
+            pass
+        return None
+    if tok.startswith(b"\xfc\x4e\x2b\xa9"):
+        b = rd(p, 512)
+        s = p - u64(b, 144) * 512
+        if s < 0 or u64(b, 144) > 16:                        # v1.1 and v1.2 superblocks only
+            return None
+        size = (u64(b, 128) + u64(b, 136)) * 512
+        if md_superblock(src, s, size):
+            return "RAID member", s, size, s
+        return None
+    if tok == b"LABELONE":
+        b = rd(p, 512)
+        s = p - u64(b, 8) * 512
+        if s >= 0 and u64(b, 8) < 4 and lvm_label(src, s):
+            return "LVM", s, 0, s
+    return None
+
+
+def find_lost_volumes(src, known=()):
+    """Search the whole drive for file systems that no partition table points to any more:
+    deleted or overwritten partitions, and the old file system of a reformatted drive."""
+    known = set(known)
+    found = {}
+    cache = set()
+    blk = 32 * MiB
+    prog = Progress("Searching for lost partitions", src.size)
+    pos = 0
+    while pos < src.size:
+        check_stop()
+        buf = src.read(pos, blk + 128)
+        for m in LOST_PATTERN.finditer(buf):
+            if m.start() >= blk:
+                break
+            try:
+                r = _lost_candidates(src, m.group(0), pos + m.start(), cache)
+            except Exception:
+                r = None
+            if r is None:
+                continue
+            fs, start, size, boot = r
+            if (start, fs) in known or (start, fs) in found:
+                continue
+            found[(start, fs)] = {"start": start, "size": size, "type": "Lost partition", "fs": fs, "boot": boot}
+        pos += blk
+        prog.show(min(pos, src.size), "%d found" % len(found))
+    prog.show(src.size, "%d found" % len(found), force=True)
+    prog.done()
+    # a volume found inside another found volume of the same kind is usually its own backup copy
+    out = []
+    for v in sorted(found.values(), key=lambda x: x["start"]):
+        out.append(v)
+    return out
+
+
 # ---- putting the layers together
 
-def discover_volumes(sources, quiet=False):
+def discover_volumes(sources, quiet=False, lost=False):
     """Partitions of every disk given, with RAID arrays assembled and LVM volumes opened.
     Each entry: {"src", "start", "size", "type", "fs", "boot", "extra"}."""
     say = (lambda *x: None) if quiet else print
@@ -4500,6 +4699,11 @@ def discover_volumes(sources, quiet=False):
     lvm_pvs = []
     for s in sources:
         ps = find_partitions(s)
+        if lost:
+            extra = find_lost_volumes(s, [(p["start"], p["fs"]) for p in ps if p["fs"] != "unknown"])
+            for x in extra:
+                say("Lost partition found at offset %d: %s, %s" % (x["start"], x["fs"], human(x["size"] or 0)))
+            ps += extra
         if not ps:
             ps = [{"start": 0, "size": s.size, "type": "Whole disk", "fs": "unknown", "boot": 0}]
         for p in ps:
@@ -4509,7 +4713,7 @@ def discover_volumes(sources, quiet=False):
                 p["fs"] = "RAID member"
                 members.setdefault(md["uuid"], []).append((md, s, p))
                 continue
-            lv = lvm_label(s, p["start"]) if p["fs"] == "unknown" else None
+            lv = lvm_label(s, p["start"]) if p["fs"] in ("unknown", "LVM") else None
             if lv:
                 p["fs"] = "LVM"
                 lvm_pvs.append((SubSource(s, p["start"], p["size"], p["type"]), lv[0], lv[1]))
@@ -4617,7 +4821,7 @@ def cmd_recover(a):
                 else found if found.startswith("FAT") or found in ("APFS", "HFS+", "HFSX") else "ext4")
         vols = [{"start": a.offset, "boot": a.boot_at if a.boot_at is not None else a.offset, "fs": kind}]
     else:
-        parts = discover_volumes([src] + alsos)
+        parts = discover_volumes([src] + alsos, lost=getattr(a, "search_lost", False))
         vols = []
         ext_parts = []
         for p in parts:
@@ -4644,12 +4848,13 @@ def cmd_recover(a):
             print("WD My Cloud Home / SanDisk ibi disk detected (%d system partitions skipped)." % (len(ext_parts) - len(mch)))
             ext_parts = mch
         vols += ext_parts
-        if not vols:
-            print("No readable partition found. Searching the whole drive for lost NTFS volumes...")
-            for v in deep_find_ntfs(src):
-                v["fs"] = "NTFS"
-                vols.append(v)
-                print("  found NTFS volume at offset %d (%s)" % (v["start"], human(v["size"])))
+        if not vols and not getattr(a, "search_lost", False):
+            print("No readable partition found. Searching the whole drive for lost partitions...")
+            for v in discover_volumes([src] + alsos, lost=True):
+                if v.get("type") == "Lost partition" or v.get("src") is not src:
+                    if v["fs"].startswith(("NTFS", "ext", "FAT", "exFAT")) or v["fs"] in (
+                            "APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
+                        vols.append(v)
         if not vols:
             print("No readable NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs or XFS volume found. Use 'carve' (deep scan) to find files by content.")
             sys.exit(3)
@@ -4658,8 +4863,10 @@ def cmd_recover(a):
     vn = 0
     for v in vols:
         src = v.get("src", top)
-        if v.get("type") and not v["type"].startswith(("No partition", "Whole disk")) and src is not top:
+        if v.get("type") and not v["type"].startswith(("No partition", "Whole disk", "Lost")) and src is not top:
             print("\n[%s]" % v["type"])
+        if v.get("type") == "Lost partition":
+            print("\n[Lost %s partition at offset %d]" % (v["fs"], v["start"]))
         if v.get("fs") in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
             fn = {"APFS": recover_apfs, "Btrfs": recover_btrfs, "XFS": recover_xfs}.get(v["fs"], recover_hfs)
             if v["fs"] in ("Btrfs", "XFS"):
@@ -4694,6 +4901,8 @@ def cmd_recover(a):
                 continue
             print("  ext4, block %d bytes, volume %s%s" % (efs.bs, human(efs.vol_size),
                                                          (", label '%s'" % efs.label) if efs.label else ""))
+            if efs.used_backup:
+                print("  main superblock damaged or overwritten; using a backup copy")
             sv = recover_ext(src, efs, a.outdir, vi, a, exts)
             grand["files"] += sv.files
             grand["bytes"] += sv.bytes
@@ -6765,6 +6974,8 @@ TA = {
         "டிஸ்க் இமேஜ் கோப்பைத் தேர்வுசெய்யவும் (NAS அல்லது RAID தொகுப்புக்குப் பல)",
     "With several drives, Meetchi reads them directly. Copying them first isn't available for drive sets yet.":
         "பல டிரைவ்கள் இருக்கும்போது Meetchi அவற்றை நேரடியாகப் படிக்கிறது. டிரைவ் தொகுப்புகளை முதலில் நகலெடுப்பது இன்னும் கிடைக்கவில்லை.",
+    "Search the whole drive for deleted partitions and for what was on it before it was reformatted (slow)":
+        "நீக்கப்பட்ட பகிர்வுகளையும், மறுவடிவமைப்புக்கு முன் டிரைவில் இருந்தவற்றையும் முழு டிரைவிலும் தேடு (மெதுவானது)",
     "Mac and NAS drives (APFS, Btrfs): read every block for more deleted files (slow)":
         "Mac, NAS டிரைவ்கள் (APFS, Btrfs): மேலும் நீக்கப்பட்ட கோப்புகளுக்கு ஒவ்வொரு பகுதியையும் படி (மெதுவானது)", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
     "Copy the drive first. Meetchi has chosen 'It's slow, freezes, makes noises or shows read errors' for you on "
@@ -7011,6 +7222,7 @@ class App:
         self.deleted_only = tk.BooleanVar(value=False)
         self.deep = tk.BooleanVar(value=False)
         self.thorough = tk.BooleanVar(value=False)
+        self.lost = tk.BooleanVar(value=False)
         self.straight = tk.BooleanVar(value=False)
         self.type_vars = {k: tk.BooleanVar(value=(k is None)) for k in
                           (None, "photos", "videos", "documents", "music", "archives", "email")}
@@ -7495,6 +7707,8 @@ class App:
                             "photos, videos and documents by their content)", variable=self.deep).pack(anchor="w")
             ttk.Checkbutton(self.adv, text="Mac and NAS drives (APFS, Btrfs): read every block for more deleted files (slow)",
                             variable=self.thorough).pack(anchor="w")
+            ttk.Checkbutton(self.adv, text="Search the whole drive for deleted partitions and for what was on it before "
+                            "it was reformatted (slow)", variable=self.lost).pack(anchor="w")
         self.toggle_adv(initial=True)
         self.check_dest()
         self.nav_buttons(back=lambda: self.show("source"), next_text="Start scan  \u203a", next_cmd=self.start)
@@ -7571,6 +7785,8 @@ class App:
                 args += ["--also", x]
             if self.thorough.get():
                 args.append("--thorough")
+            if self.lost.get():
+                args.append("--search-lost")
         return args
 
     # ---------------------------------------------------------------- running
@@ -8290,7 +8506,7 @@ def main():
     p = sp.add_parser("scan", help="show partitions and file systems")
     p.add_argument("image")
     p.add_argument("--map")
-    p.add_argument("--deep", action="store_true", help="search the whole image for lost NTFS volumes")
+    p.add_argument("--deep", action="store_true", help="search the whole drive for lost partitions")
     p.add_argument("--also", action="append", metavar="DISK", help="another disk of the same NAS or RAID set")
     p.set_defaults(fn=cmd_scan)
 
@@ -8313,6 +8529,9 @@ def main():
     p.add_argument("--select", help="text file listing report paths to recover (one per line)")
     p.add_argument("--also", action="append", metavar="DISK",
                    help="another disk (or image) of the same NAS or RAID set; repeat for each")
+    p.add_argument("--search-lost", action="store_true",
+                   help="also search the whole drive for deleted or overwritten partitions and the old file "
+                        "system of a reformatted drive (reads the whole drive)")
     p.add_argument("--thorough", action="store_true",
                    help="APFS and Btrfs: also read every block for older folder records (finds more deleted "
                         "files and rebuilds badly damaged drives; slow)")

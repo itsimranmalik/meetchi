@@ -21,6 +21,7 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 | Linux drives (ext2/3/4, Btrfs, XFS) | All existing files with names and folders, plus deleted files on Btrfs |
 | iPhone and iPad backups (made by iTunes or Finder) | Photos, videos, WhatsApp media, message attachments, voice memos and app documents, with their real names and dates. A backup stores them under coded names, so Meetchi rebuilds them from its `Manifest.db`. |
 | Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
+| Deleted partitions, wiped partition tables, reformatted drives | The lost partition search reads the whole drive for any file system Meetchi knows. It rebuilds it from whatever copy of its header survives, so a drive quick-formatted from one file system to another often still gives back its old files with names. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
 
 ## iPhone and iPad backups
@@ -165,6 +166,7 @@ python meetchi.py wizard                    text-only guided mode
 python meetchi.py gui                       open the window
 python meetchi.py health  DEVICE            drive health in plain words
 python meetchi.py recover DISK1 OUTDIR --also DISK2 --also DISK3    a NAS or RAID set
+python meetchi.py recover DISK OUTDIR --search-lost   also look for deleted partitions and reformatted file systems
 python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 
@@ -203,6 +205,7 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * NAS disks made with the real Linux tools on GitHub's machines (`NAS test disks` workflow): a Synology-style SHR (RAID 5 + LVM + Btrfs with shared folders, a snapshot, compression and deleted files), also with a disk missing; RAID 0/1/6/10 and linear arrays, striped LVM, Btrfs RAID 1 and XFS with 2,600 files
 * APFS (normal and case sensitive) and HFS+ disks made on GitHub's macOS machines (`Mac test disks` workflow): 3,000 files, fragmented files, hard links, compressed files, deleted files, an encrypted volume and a wiped APFS index
 * A simulated WD My Cloud Home disk
+* Lost partitions: eight file systems on a drive with no partition table (`tests/lost_build.py`), and an ext4 drive quick-formatted as NTFS
 * The window in English and Tamil, light and dark, plus screenshots taken on GitHub's Windows and macOS machines (`tests/ci_screens.py`, Window screenshots workflow). Under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
 * Imaging with injected bad sectors and a resumed run
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`

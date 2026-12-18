@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.10
+
+* **Lost partition search:** reads the whole drive looking for any file system that no partition table points to any more. It finds partitions that were deleted, a partition table that was wiped, and the old file system of a drive that was quick-formatted. It knows every type Meetchi reads: NTFS, FAT, exFAT, ext2/3/4, APFS, HFS+, Btrfs, XFS, and RAID and LVM members.
+  * It works out where each file system starts from whatever copy of its header survives. That includes NTFS and FAT backup boot sectors, ext4's spare superblocks, Btrfs's mirror superblocks, XFS's per-group headers, and APFS's checkpoint copies.
+  * In the window: Options → More options → "Search the whole drive for deleted partitions and for what was on it before it was reformatted". From a terminal: `recover --search-lost`, or `scan --deep` to only list them.
+  * It runs on its own when a drive has no readable partition at all. Before, that only looked for NTFS.
+* **ext4 with a damaged or overwritten superblock** is read from a backup copy.
+* **Tests:**
+  * A drive with no partition table holding eight file systems (NTFS, FAT32, exFAT, ext4, Btrfs, XFS, HFS+ and APFS) at odd offsets: all 2,211 files were recovered exactly.
+  * An ext4 drive quick-formatted as NTFS: all 434 original files came back.
+
 ## 1.9
 
 * **NAS drives:** Synology, UGREEN, QNAP, Netgear ReadyNAS and Linux servers.
