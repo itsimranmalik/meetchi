@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-hdd_recover.py  -  hard drive and memory card recovery toolkit (single file, no dependencies)
+Meetchi (மீட்சி, "recovery" in Tamil)  -  free data recovery for hard drives, SSDs,
+USB sticks and memory cards. Single file, no dependencies.
 
 Easiest way: download the app for Windows, macOS or Linux from the Releases page,
 or run this file with no command. Both open a window that walks you through it:
-  python hdd_recover.py
-(Text-only guided mode without a window: python hdd_recover.py wizard)
+  python meetchi.py
+(Text-only guided mode without a window: python meetchi.py wizard)
 
 Stages, for those who prefer commands
   image    Clone a failing drive to an image file. Reads good areas first,
@@ -31,13 +32,13 @@ failing, image it first and recover from the image. Needs Administrator
 (Windows) or root (Linux/macOS) to read whole drives.
 
 Examples (Windows, Administrator prompt)
-  python hdd_recover.py disks
-  python hdd_recover.py image   \\\\.\\PhysicalDrive2  E:\\rescue\\disk.img
-  python hdd_recover.py recover E:\\rescue\\disk.img  E:\\rescue\\files --ext photos
-  python hdd_recover.py carve   E:\\rescue\\disk.img  E:\\rescue\\carved
+  python meetchi.py disks
+  python meetchi.py image   \\\\.\\PhysicalDrive2  E:\\rescue\\disk.img
+  python meetchi.py recover E:\\rescue\\disk.img  E:\\rescue\\files --ext photos
+  python meetchi.py carve   E:\\rescue\\disk.img  E:\\rescue\\carved
 
 Examples (Linux / macOS)
-  sudo python3 hdd_recover.py recover /dev/sdb /mnt/big/recovered --deleted-only
+  sudo python3 meetchi.py recover /dev/sdb /mnt/big/recovered --deleted-only
 """
 
 import argparse
@@ -49,7 +50,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.2"
+VERSION = "1.3"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -392,7 +393,7 @@ class RescueMap:
     def save(self, path):
         tmp = path + ".tmp"
         with open(tmp, "w") as f:
-            f.write("# Mapfile. Created by hdd_recover.py %s\n" % VERSION)
+            f.write("# Mapfile. Created by Meetchi %s\n" % VERSION)
             f.write("# current_pos  current_status  current_pass\n")
             f.write("0x%08X     ?               %d\n" % (self.cur_pos, self.cur_pass))
             f.write("#      pos        size  status\n")
@@ -595,8 +596,21 @@ def ntfs_boot_ok(bs):
     return bps in (512, 1024, 2048, 4096) and spc != 0 and u64(bs, 0x28) > 0 and u64(bs, 0x30) > 0
 
 
+ENCRYPTED_HELP = {
+    "BitLocker": "BitLocker encrypted. Unlock it in Windows (it gets a drive letter), then recover from the "
+                 "drive letter, e.g. \\\\.\\E: (in the window: 'Use a drive letter').",
+    "LUKS": "Linux LUKS encrypted. Unlock it on Linux (cryptsetup open), then recover from /dev/mapper/NAME.",
+    "APFS": "Mac APFS. Names and folders can't be rebuilt; use the deep scan. If it is FileVault "
+            "encrypted, even the deep scan will find nothing.",
+}
+
+
 def detect_fs(src, off, size):
     bs = src.read(off, 512)
+    if bs[3:11] == b"-FVE-FS-":
+        return "BitLocker", off
+    if bs[:6] == b"LUKS\xba\xbe":
+        return "LUKS", off
     if ntfs_boot_ok(bs):
         return "NTFS", off
     if bs[3:11] == b"EXFAT   ":
@@ -726,6 +740,8 @@ def cmd_scan(a):
             n, p["start"], human(p["size"]), p["type"], p["fs"]))
         if p["boot"] != p["start"]:
             print("    primary boot sector damaged, backup found at offset %d" % p["boot"])
+        if p["fs"] in ENCRYPTED_HELP:
+            print("    " + ENCRYPTED_HELP[p["fs"]])
         if p["fs"].startswith("ext"):
             try:
                 if all(mch_layout(Ext4(src, p["start"]))):
@@ -738,7 +754,7 @@ def cmd_scan(a):
         for v in vols:
             print("NTFS volume at offset %d  size %s  (found via %s boot sector at %d)" % (
                 v["start"], human(v["size"]), v["kind"], v["boot"]))
-            print("    python hdd_recover.py recover \"%s\" OUTDIR --offset %d --boot-at %d" % (
+            print("    python meetchi.py recover \"%s\" OUTDIR --offset %d --boot-at %d" % (
                 a.image, v["start"], v["boot"]))
         if not vols:
             print("No NTFS volumes found. Use 'carve' to pull files out by signature.")
@@ -2219,6 +2235,8 @@ def cmd_recover(a):
                 ext_parts.append(p)
             elif p["fs"].startswith(("FAT", "exFAT")):
                 vols.append(p)
+            elif p["fs"] in ENCRYPTED_HELP:
+                print("Partition at %d (%s): %s" % (p["start"], human(p["size"]), ENCRYPTED_HELP[p["fs"]]))
             else:
                 print("Skipping partition at %d (%s, %s). Use 'carve' if it held your files."
                       % (p["start"], p["fs"], human(p["size"])))
@@ -2904,11 +2922,26 @@ def list_disks():
             data = json.loads(r.stdout or "[]")
             if isinstance(data, dict):
                 data = [data]
+            system = set()
+            try:
+                r2 = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                     "Get-Disk | Where-Object { $_.IsSystem -or $_.IsBoot } | "
+                                     "Select-Object -ExpandProperty Number"],
+                                    capture_output=True, text=True, timeout=60, creationflags=0x08000000)
+                system = {x.strip() for x in r2.stdout.split()}
+            except Exception:
+                pass
             for d in sorted(data, key=lambda x: int(x.get("DeviceId") or 0)):
                 bus = d.get("BusType")
-                bus = {7: "USB", 11: "SATA", 17: "NVMe", 3: "ATA"}.get(bus, bus)
+                bus = {7: "USB", 11: "SATA", 17: "NVMe", 3: "ATA", 12: "SD"}.get(bus, bus)
+                media = d.get("MediaType")
+                media = {3: "HDD", 4: "SSD", 5: "SCM"}.get(media, media)
+                kind = ", ".join(str(x) for x in (bus, media) if x and x not in ("Unspecified", 0))
+                health = d.get("HealthStatus")
+                health = {0: "Healthy", 1: "Warning", 2: "Unhealthy"}.get(health, health)
+                note = "  [Windows system drive]" if str(d.get("DeviceId")) in system else ""
                 out.append(("\\\\.\\PhysicalDrive%s" % d.get("DeviceId"),
-                            "%s  (%s, health: %s)" % (d.get("FriendlyName"), bus, d.get("HealthStatus")),
+                            "%s  (%s, health: %s)%s" % (d.get("FriendlyName"), kind, health, note),
                             int(d.get("Size") or 0)))
         elif sys.platform == "darwin":
             r = subprocess.run(["diskutil", "list"], capture_output=True, text=True, timeout=60)
@@ -2977,7 +3010,7 @@ def _ns(**kw):
 def cmd_wizard(a):
     line = "=" * 72
     print(line)
-    print(" hdd_recover %s  guided recovery" % VERSION)
+    print(" Meetchi %s  guided recovery" % VERSION)
     print(line)
     print("""
  Before you start:
@@ -3075,6 +3108,66 @@ def cmd_wizard(a):
 # graphical interface (tkinter ships with Python on Windows, macOS and Linux)
 # --------------------------------------------------------------------------
 
+ICON_PNG = (
+    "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"
+    "DwuTqWDH5fH1AAAAAElFTkSuQmCC")
+
+
 def gui_available():
     import importlib.util
     if importlib.util.find_spec("tkinter") is None:
@@ -3109,7 +3202,7 @@ class Job:
     def __init__(self, args, needs_admin, on_exit):
         import tempfile
         import threading
-        self.dir = tempfile.mkdtemp(prefix="hdd_recover_")
+        self.dir = tempfile.mkdtemp(prefix="meetchi_")
         self.status = os.path.join(self.dir, "status.json")
         self.stopf = os.path.join(self.dir, "stop")
         self.log = os.path.join(self.dir, "log.txt")
@@ -3221,14 +3314,19 @@ class App:
     def __init__(self, root, tk, ttk, filedialog, messagebox):
         self.root, self.tk, self.ttk = root, tk, ttk
         self.fd, self.mb = filedialog, messagebox
-        root.title("HDD Recover %s" % VERSION)
+        root.title("Meetchi %s" % VERSION)
+        try:
+            self.icon = tk.PhotoImage(data=ICON_PNG)
+            root.iconphoto(True, self.icon)
+        except Exception:
+            pass
         root.minsize(780, 560)
         style = ttk.Style()
         if not IS_WIN and sys.platform != "darwin" and "clam" in style.theme_names():
             style.theme_use("clam")
-        style.configure("Title.TLabel", font=("TkDefaultFont", 15, "bold"))
+        style.configure("Title.TLabel", font=("TkDefaultFont", 18, "bold"), foreground="#0A3A42")
         style.configure("Big.TButton", padding=(14, 6))
-        style.configure("Green.Horizontal.TProgressbar", background="#2e7d32", troughcolor="#e6e6e6")
+        style.configure("Green.Horizontal.TProgressbar", background="#12707A", troughcolor="#e6e6e6")
         self.job = None
         self.queue = []
         self.mode = tk.StringVar(value="recover")
@@ -3243,8 +3341,17 @@ class App:
 
         m = ttk.Frame(root, padding=14)
         m.pack(fill="both", expand=True)
-        ttk.Label(m, text="Recover files from hard drives, USB sticks and memory cards",
-                  style="Title.TLabel").pack(anchor="w")
+        head = ttk.Frame(m)
+        head.pack(anchor="w", fill="x")
+        try:
+            self.head_icon = tk.PhotoImage(data=ICON_PNG)
+            ttk.Label(head, image=self.head_icon).pack(side="left", padx=(0, 10))
+        except Exception:
+            pass
+        ht = ttk.Frame(head)
+        ht.pack(side="left")
+        ttk.Label(ht, text="Meetchi", style="Title.TLabel").pack(anchor="w")
+        ttk.Label(ht, text="Recover files from hard drives, SSDs, USB sticks and memory cards").pack(anchor="w")
         ttk.Label(m, wraplength=860, foreground="#a33", text=(
             "If the drive clicks, grinds or does not spin, stop and use a professional recovery service. "
             "Never format or initialise the drive. Save recovered files to a different drive. "
@@ -3263,6 +3370,8 @@ class App:
         b1.pack(fill="x", pady=(6, 0))
         ttk.Button(b1, text="Refresh list", command=self.refresh_disks).pack(side="left")
         ttk.Button(b1, text="Use an image file instead...", command=self.pick_image_source).pack(side="left", padx=6)
+        if IS_WIN:
+            ttk.Button(b1, text="Use a drive letter...", command=self.pick_letter).pack(side="left")
         self.source_label = ttk.Label(b1, text="No drive selected")
         self.source_label.pack(side="left", padx=10)
 
@@ -3345,6 +3454,24 @@ class App:
         if sel:
             self.source, self.source_size = self.disk_rows[sel[0]]
             self.source_label.configure(text="Selected: %s" % self.source)
+            desc = self.disks.item(sel[0], "values")[1]
+            if "system drive" in desc:
+                self.say("Note: this is the drive Windows runs from. Save recovered files somewhere else, and "
+                         "expect it to be slower and less complete while Windows is using it.")
+            if any(k in desc for k in ("SSD", "NVMe")):
+                self.say("Note: this is an SSD. SSDs usually wipe deleted files within moments (TRIM), so "
+                         "deleted files are rarely recoverable. Existing files and damaged drives can be.")
+
+    def pick_letter(self):
+        from tkinter import simpledialog
+        letter = simpledialog.askstring(
+            "Meetchi", "Drive letter to recover from (for example E).\n\n"
+                       "Use this for a BitLocker drive after unlocking it in Windows.", parent=self.root)
+        if letter and letter.strip()[:1].isalpha():
+            self.disks.selection_remove(*self.disks.selection())
+            self.source = "\\\\.\\%s:" % letter.strip()[0].upper()
+            self.source_size = 0
+            self.source_label.configure(text="Drive letter: %s" % self.source)
 
     def pick_image_source(self):
         p = self.fd.askopenfilename(title="Choose a disk image file")
@@ -3406,10 +3533,10 @@ class App:
             return
         src, dest = self.source, self.dest.get().strip()
         if not src:
-            self.mb.showwarning("HDD Recover", "Choose the drive (or image file) to recover from.")
+            self.mb.showwarning("Meetchi", "Choose the drive (or image file) to recover from.")
             return
         if not dest:
-            self.mb.showwarning("HDD Recover", "Choose a folder to save the recovered files in.")
+            self.mb.showwarning("Meetchi", "Choose a folder to save the recovered files in.")
             return
         os.makedirs(dest, exist_ok=True)
         steps = []
@@ -3417,11 +3544,11 @@ class App:
         if self.mode.get() == "image":
             img = self.image_path.get().strip()
             if not img:
-                self.mb.showwarning("HDD Recover", "Choose where to save the drive image.")
+                self.mb.showwarning("Meetchi", "Choose where to save the drive image.")
                 return
             f = free_space(img)
             if f is not None and self.source_size and f < self.source_size and not self.mb.askyesno(
-                    "HDD Recover", "Only %s is free there but the image needs %s. Continue anyway?" % (
+                    "Meetchi", "Only %s is free there but the image needs %s. Continue anyway?" % (
                         human(f), human(self.source_size))):
                 return
             steps.append(("Cloning the drive", ["image", src, img], True))
@@ -3491,9 +3618,15 @@ class App:
         dest = self.dest.get().strip()
         if code == 2:
             self.phase.configure(text="Stopped. Press Start again to carry on where it left off.")
+        elif code == 3 and any(k in self.log.get("1.0", "end") for k in ("BitLocker encrypted", "LUKS encrypted")):
+            self.phase.configure(text="This drive is encrypted. Unlock it first, then recover from the unlocked drive.")
+            self.mb.showinfo("Meetchi", "This drive is encrypted, so its files can't be read directly.\n\n"
+                             "BitLocker: unlock it in Windows (enter the password or recovery key), then press "
+                             "'Use a drive letter' and enter its letter.\n\nLUKS (Linux): unlock it with "
+                             "cryptsetup, then choose /dev/mapper/NAME as an image file.")
         elif code == 3:
             self.phase.configure(text="No readable file system found.")
-            if self.mb.askyesno("HDD Recover", "No readable file system was found on this drive.\n\n"
+            if self.mb.askyesno("Meetchi", "No readable file system was found on this drive.\n\n"
                                 "Run a deep scan? It finds photos, videos and documents by their content, "
                                 "but without their original names."):
                 self.queue = [("Deep scan", ["carve", self.work, os.path.join(dest, "Carved")],
@@ -3609,7 +3742,7 @@ class Results:
     def recover(self):
         sel = self.tree.selection()
         if not sel:
-            self.app.mb.showinfo("HDD Recover", "Select the files to recover first.", parent=self.win)
+            self.app.mb.showinfo("Meetchi", "Select the files to recover first.", parent=self.win)
             return
         keys = [self.rows[self.items[i]][0] for i in sel]
         self.win.destroy()
@@ -3672,10 +3805,10 @@ def main():
         except Exception:
             pass
     if not argv:
-        if gui_available() and not (sys.stdin and sys.stdin.isatty() and os.environ.get("HDD_RECOVER_TEXT")):
+        if gui_available() and not (sys.stdin and sys.stdin.isatty() and os.environ.get("MEETCHI_TEXT")):
             run_gui()
             return
-    ap = argparse.ArgumentParser(description="Hard drive recovery: image, scan, recover (NTFS), carve.",
+    ap = argparse.ArgumentParser(description="Meetchi: data recovery. Run with no command to open the window.",
                                  formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sp = ap.add_subparsers(dest="cmd")
 

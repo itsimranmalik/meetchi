@@ -3,3 +3,6 @@ __pycache__/
 *.img
 *.img.map
 *.map.tmp
+build/
+dist/
+*.spec

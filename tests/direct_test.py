@@ -1,6 +1,6 @@
 """Recover directly from a 'drive' that throws read errors inside one photo, then resume."""
 import sys, argparse, os, shutil
-sys.path.insert(0, "/home/claude"); import hdd_recover as h
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))); import meetchi as h
 img = "/tmp/mch/mch_disk.img"
 s = h.Source(img); fs = h.Ext4(s, 26214400)
 db, files = h.mch_layout(fs)

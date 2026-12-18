@@ -4,7 +4,7 @@ import hashlib, os, random, shutil, subprocess, sys, json, time
 W = "/tmp/fat"
 shutil.rmtree(W, ignore_errors=True); os.makedirs(W)
 rnd = random.Random(5)
-TOOL = "/home/claude/hdd_recover.py"
+TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "meetchi.py")
 
 
 def sh(*a, **k):

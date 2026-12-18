@@ -3,7 +3,7 @@ import os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
-import hdd_recover as h
+import meetchi as h
 
 broken, big, work = sys.argv[1], sys.argv[2], sys.argv[3]
 asked = []

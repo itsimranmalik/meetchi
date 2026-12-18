@@ -23,34 +23,34 @@ jobs:
       - name: Install PyInstaller
         run: python -m pip install pyinstaller
       - name: Smoke test
-        run: python hdd_recover.py --help
+        run: python meetchi.py --help
 
       - name: Build for Windows
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --onefile --windowed --uac-admin --name HDD-Recover hdd_recover.py
-          Compress-Archive -Path dist/HDD-Recover.exe -DestinationPath dist/HDD-Recover-Windows.zip
+          pyinstaller --onefile --windowed --uac-admin --name Meetchi --icon assets/meetchi.ico meetchi.py
+          Compress-Archive -Path dist/Meetchi.exe -DestinationPath dist/Meetchi-Windows.zip
       - name: Build for macOS
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --name "HDD Recover" --osx-bundle-identifier com.itsimranmalik.hddrecover hdd_recover.py
-          "dist/HDD Recover.app/Contents/MacOS/HDD Recover" --help
-          cd dist && ditto -c -k --keepParent "HDD Recover.app" HDD-Recover-macOS.zip
+          pyinstaller --windowed --name Meetchi --icon assets/meetchi.icns --osx-bundle-identifier com.itsimranmalik.meetchi meetchi.py
+          dist/Meetchi.app/Contents/MacOS/Meetchi --help
+          cd dist && ditto -c -k --keepParent Meetchi.app Meetchi-macOS.zip
       - name: Build for Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y python3-tk
-          pyinstaller --onefile --name hdd-recover hdd_recover.py
-          ./dist/hdd-recover --help
-          cd dist && tar czf HDD-Recover-Linux.tar.gz hdd-recover
+          pyinstaller --onefile --name meetchi meetchi.py
+          ./dist/meetchi --help
+          cd dist && tar czf Meetchi-Linux.tar.gz meetchi
 
       - uses: actions/upload-artifact@v4
         with:
-          name: HDD-Recover-${{ runner.os }}
+          name: Meetchi-${{ runner.os }}
           path: |
-            dist/HDD-Recover-Windows.zip
-            dist/HDD-Recover-macOS.zip
-            dist/HDD-Recover-Linux.tar.gz
+            dist/Meetchi-Windows.zip
+            dist/Meetchi-macOS.zip
+            dist/Meetchi-Linux.tar.gz
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')

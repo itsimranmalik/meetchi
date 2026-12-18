@@ -1,7 +1,14 @@
-# hdd-recover
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/meetchi-logo-dark.svg">
+    <img src="assets/meetchi-logo.svg" alt="Meetchi" width="440">
+  </picture>
+</p>
 
-Gets files back from hard drives, external drives, USB sticks, SD cards and NAS drives.
-It is one Python file with no dependencies, and it never writes to the drive you are recovering.
+<p align="center"><b>Free data recovery for hard drives, SSDs, USB sticks and memory cards.</b><br>
+Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
+
+*Meetchi* (மீட்சி) is Tamil for recovery: getting back something that was lost.
 
 ## What it recovers
 
@@ -13,6 +20,40 @@ It is one Python file with no dependencies, and it never writes to the drive you
 | WD My Cloud Home | The real folders and names, rebuilt from the device's `index.db`. The device stores files under random IDs. |
 | Anything else, or badly damaged drives | Deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content (no names) |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
+
+## Which drives it works with
+
+Meetchi reads the raw drive through the operating system, so the type of drive doesn't matter. It works with:
+
+* hard drives (SATA, IDE or USB)
+* SATA SSDs and NVMe SSDs
+* USB sticks and SD, microSD and CF cards
+* drives taken out of a NAS box or an external enclosure
+* disk images, including `.img` files made with `ddrescue`
+
+512-byte and 4K sector drives are both detected automatically.
+
+What you can get back depends on the drive and what happened to it:
+
+| Situation | Hard drive | SSD or NVMe | USB stick or memory card |
+|---|---|---|---|
+| Drive shows as RAW, asks to be formatted, or the partition is lost | ✓ | ✓ | ✓ |
+| Damaged or failing drive (cloned first) | ✓ | ✓ while it still responds | ✓ |
+| Deleted files | ✓ unless overwritten | Rarely, see TRIM below | ✓ usually |
+| Formatted drive (quick format) | Often | Rarely | Often |
+| BitLocker / LUKS encrypted | After unlocking, see below | After unlocking | After unlocking |
+
+**TRIM on SSDs:** when you delete a file on an SSD, Windows, macOS and Linux tell the SSD which blocks are free (TRIM). The SSD then erases them, usually within seconds or minutes. After that, every recovery tool reads zeros there. This includes the expensive commercial ones. On an SSD:
+* existing files on a damaged file system can still be recovered
+* deleted files usually can't, unless TRIM was off, or the SSD was in a USB enclosure that doesn't pass TRIM through
+
+**Encrypted drives:** many Windows 11 laptops encrypt their internal drive with BitLocker by default. Meetchi recognises BitLocker and explains what to do:
+1. Unlock the drive in Windows with its password or recovery key.
+2. Recover from its drive letter. In the window, use **Use a drive letter**. From a terminal, use `\\.\E:` as the source.
+
+For Linux LUKS, unlock the drive with `cryptsetup open`, then use `/dev/mapper/NAME` as the source.
+
+**Failing SSDs** often stop responding all at once, instead of slowing down gradually like hard drives. If an SSD is acting strangely, clone it first.
 
 ## Before you start
 
@@ -27,9 +68,9 @@ You don't need to install Python for these.
 
 | System | File | How to open it |
 |---|---|---|
-| Windows 10/11 | `HDD-Recover-Windows.zip` | Unzip it and double-click `HDD-Recover.exe`. Allow the Administrator prompt. |
-| macOS | `HDD-Recover-macOS.zip` | Unzip it, then right-click `HDD Recover` and choose Open the first time. When you start a recovery from a drive, macOS asks for your password. |
-| Linux | `HDD-Recover-Linux.tar.gz` | Extract it and run `./hdd-recover`. A password prompt appears when it reads a drive. |
+| Windows 10/11 | `Meetchi-Windows.zip` | Unzip it and double-click `Meetchi.exe`. Allow the Administrator prompt. |
+| macOS | `Meetchi-macOS.zip` | Unzip it, then right-click `Meetchi` and choose Open the first time. When you start a recovery from a drive, macOS asks for your password. |
+| Linux | `Meetchi-Linux.tar.gz` | Extract it and run `./meetchi`. A password prompt appears when it reads a drive. |
 
 The apps are not code-signed yet:
 
@@ -39,10 +80,10 @@ The apps are not code-signed yet:
 **Or run it with Python (3.8 or newer)** on any system:
 
 ```
-python hdd_recover.py
+python meetchi.py
 ```
 
-On Linux you may need `sudo apt install python3-tk` first. If the window can't open, for example over SSH, run `python hdd_recover.py wizard` for a text-only guided mode.
+On Linux you may need `sudo apt install python3-tk` first. If the window can't open, for example over SSH, run `python meetchi.py wizard` for a text-only guided mode.
 
 ![Main window](docs/main-window.png)
 
@@ -65,17 +106,17 @@ The recovery itself runs as a background process. You can stop it at any time an
 The same tool works from a terminal. Run these as Administrator on Windows, or with `sudo` on Mac and Linux.
 
 ```
-python hdd_recover.py disks                     list drives
-python hdd_recover.py scan    SOURCE            show partitions (--deep finds lost NTFS volumes)
-python hdd_recover.py recover SOURCE OUTDIR     recover with names
+python meetchi.py disks                     list drives
+python meetchi.py scan    SOURCE            show partitions (--deep finds lost NTFS volumes)
+python meetchi.py recover SOURCE OUTDIR     recover with names
     --ext photos,videos,documents,music,archives,email   or   --ext jpg,pdf
     --deleted-only  --existing-only  --contains Pictures  --min-size N
     --list-only     write the report only
     --resume        skip files already recovered
-python hdd_recover.py image   SOURCE drive.img  clone a failing drive (Ctrl+C and rerun to resume)
-python hdd_recover.py carve   SOURCE OUTDIR     deep scan by file content
-python hdd_recover.py wizard                    text-only guided mode
-python hdd_recover.py gui                       open the window
+python meetchi.py image   SOURCE drive.img  clone a failing drive (Ctrl+C and rerun to resume)
+python meetchi.py carve   SOURCE OUTDIR     deep scan by file content
+python meetchi.py wizard                    text-only guided mode
+python meetchi.py gui                       open the window
 ```
 
 `SOURCE` can be a drive or an image file made with `image`:
@@ -93,9 +134,15 @@ When you recover from an image, any file that touches a sector the drive could n
 * `MyCloudHome/...`: files from a WD My Cloud Home
 * `Carved/...`: files found by the deep scan
 
+## Logo
+
+The logo files are in `assets/`. They are made by `assets/src/make_logo.py`, which converts all text to outlines, including the Tamil, so the logo looks the same on every system. It shows a drive platter with one recovered sector, inside a "bring it back" arrow.
+
+To set the image shown when the repo link is shared, upload `assets/meetchi-social.png` under **Settings → General → Social preview**.
+
 ## Building the apps
 
-The `Build apps` GitHub Actions workflow uses PyInstaller to build the Windows, macOS and Linux apps. You can run it from the Actions tab. Pushing a tag such as `v1.2` also builds them and attaches them to a release.
+The `Build apps` GitHub Actions workflow uses PyInstaller to build the Windows, macOS and Linux apps. You can run it from the Actions tab. Pushing a tag such as `v1.3` also builds them and attaches them to a release.
 
 ## Tests
 
@@ -113,7 +160,8 @@ They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs
 
 ## Limits
 
-* Mac drives (APFS, HFS+) and multi-disk NAS volumes (mdadm, LVM, btrfs) are only covered by the deep scan.
+* Mac drives (APFS, HFS+) and multi-disk NAS volumes (mdadm, LVM, btrfs) are only covered by the deep scan. FileVault encrypted Macs and Apple T2/M-series internal SSDs can't be read at all.
+* SSDs with TRIM: deleted files are usually gone for good (see above).
 * Deleted files on ext4 cannot be rebuilt with names, because ext4 erases where the file was stored.
 * Carved videos that were stored in pieces on the disk may be incomplete.
 * Not yet tested on real hardware. The image test fakes bad sectors in software. The Windows drive reading code, the macOS and Linux password prompts and the `.bat` launcher have not been run outside the GitHub build machines. The window has only been tested on Linux.

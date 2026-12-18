@@ -1,7 +1,7 @@
 """Simulate a failing drive by injecting read errors, image it, check the result."""
 import argparse, hashlib, os, sys, random
-sys.path.insert(0, "/home/claude")
-import hdd_recover as h
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import meetchi as h
 
 SRC, DST = "/tmp/t/disk.img", "/tmp/t/rescued.img"
 for p in (DST, DST + ".map"):
