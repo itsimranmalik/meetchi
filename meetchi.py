@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.12"
+VERSION = "1.13"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -8126,6 +8126,14 @@ def notify(root, title, text):
         pass
 
 
+def pil_available():
+    try:
+        __import__("PIL.ImageTk")
+        return True
+    except Exception:
+        return False
+
+
 def summarise(dest):
     """Counts from every report in the results folder, for the finish screen."""
     s = {"files": 0, "bytes": 0, "damaged": [], "cats": {}, "carved": 0}
@@ -8159,6 +8167,174 @@ def summarise(dest):
                 if r.get("Condition", "good") != "good":
                     s["damaged"].append((path, r.get("Condition", "")))
     return s
+
+
+COPIES_DIR = "Copies of other files"
+REPORT_NAME = "Meetchi report.html"
+
+
+def recovered_files(dest):
+    """Every recovered file under the results folder (not reports, not moved copies)."""
+    out = []
+    for root, dirs, files in os.walk(dest):
+        rel_root = os.path.relpath(root, dest)
+        if rel_root.split(os.sep)[0] == COPIES_DIR:
+            continue
+        for n in files:
+            if root == dest and (n.endswith(".csv") or n == REPORT_NAME or n.startswith(".meetchi")):
+                continue
+            if n == "carve_report.csv":
+                continue
+            out.append(os.path.join(root, n))
+    return out
+
+
+def find_duplicates(dest, progress=None):
+    """Groups of identical files: [(the one to keep, [copies])]. Same size first, then SHA-1 of the content."""
+    import hashlib
+    by_size = {}
+    for p in recovered_files(dest):
+        try:
+            sz = os.path.getsize(p)
+        except OSError:
+            continue
+        if sz:
+            by_size.setdefault(sz, []).append(p)
+    groups = {}
+    todo = [p for lst in by_size.values() if len(lst) > 1 for p in lst]
+    for n, p in enumerate(todo):
+        h = hashlib.sha1()
+        try:
+            with open(long_path(p), "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            continue
+        groups.setdefault((os.path.getsize(p), h.hexdigest()), []).append(p)
+        if progress:
+            progress(n + 1, len(todo))
+
+    def rank(p):
+        r = os.path.relpath(p, dest).replace(os.sep, "/")
+        lower = "/" + r.lower() + "/"
+        return (("/deleted/" in lower) + ("/carved/" in lower) * 2 + ("/snapshots/" in lower), len(r), r)
+    out = []
+    for lst in groups.values():
+        if len(lst) > 1:
+            lst.sort(key=rank)
+            out.append((lst[0], lst[1:]))
+    return out
+
+
+def move_copies(dest, dups):
+    import shutil
+    moved = 0
+    for keep, copies in dups:
+        for c in copies:
+            rel = os.path.relpath(c, dest)
+            target = os.path.join(dest, COPIES_DIR, rel)
+            try:
+                os.makedirs(long_path(os.path.dirname(target)), exist_ok=True)
+                shutil.move(long_path(c), long_path(target))
+                moved += 1
+            except OSError:
+                pass
+    return moved
+
+
+def write_html_report(dest):
+    """A page summarising the recovery, with every file listed and linked. Returns its path."""
+    import html
+    from urllib.parse import quote
+    s = summarise(dest)
+    rows = []
+    reports = []
+    try:
+        reports = sorted(os.path.join(dest, n) for n in os.listdir(dest) if n.endswith("_report.csv"))
+    except OSError:
+        pass
+    carve = os.path.join(dest, "Carved", "carve_report.csv")
+    if os.path.exists(carve):
+        reports.append(carve)
+    tops = [d for d in os.listdir(dest) if os.path.isdir(os.path.join(dest, d))] if os.path.isdir(dest) else []
+    for rp in reports:
+        prefix = os.path.basename(rp)[:-len("_report.csv")]
+        with open(rp, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                saved = r.get("Saved as") if rp != carve else r.get("File")
+                if not saved or saved.startswith("FAILED") or saved.endswith("(from earlier run)"):
+                    continue
+                path = ((r.get("State") + "/") if r.get("State") else "") + (r.get("Path") or r.get("File") or "")
+                cands = [os.path.join(dest, "Carved", saved)] if rp == carve else \
+                    [os.path.join(dest, saved), os.path.join(dest, prefix, saved)] + [os.path.join(dest, t, saved) for t in tops]
+                cands += [os.path.join(dest, COPIES_DIR, os.path.relpath(c, dest)) for c in cands]
+                real = next((c for c in cands if os.path.exists(c)), None)
+                link = quote(os.path.relpath(real, dest).replace(os.sep, "/")) if real else ""
+                rows.append((path, r.get("Size", ""), r.get("Modified", ""), r.get("Condition", "good"), link,
+                             category_of(path)))
+    names = dict(CATS)
+    cats = "".join("<tr><td>%s</td><td>%d</td><td>%s</td></tr>" % (html.escape(names.get(c, c.title())), n, human(sz))
+                   for c, (n, sz) in sorted(s["cats"].items(), key=lambda kv: -kv[1][0]))
+    body = []
+    for path, size, mod, cond, link, cat in rows:
+        try:
+            hs = human(int(size))
+        except ValueError:
+            hs = size
+        name = html.escape(path)
+        cell = '<a href="%s">%s</a>' % (link, name) if link else name
+        body.append('<tr data-c="%s" class="%s"><td>%s</td><td data-s="%s">%s</td><td>%s</td><td>%s</td></tr>' % (
+            cat, "ok" if cond == "good" else "bad", cell, size or 0, hs, html.escape(mod or ""), html.escape(tr(cond))))
+    page = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Meetchi report</title>
+<style>
+body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:24px;color:#163a3d;background:#f4f7f6}
+h1{color:#0e6b6f;margin:0 0 4px}.muted{color:#66807f}table{border-collapse:collapse;background:#fff}
+td,th{padding:5px 10px;border-bottom:1px solid #e2ebe9;text-align:left;font-size:14px}
+th{background:#e6f0ee;cursor:pointer}tr.bad td{color:#a4541a}#q{padding:6px;width:320px;margin:12px 0}
+.cards td{font-size:15px}
+</style></head><body>
+<h1>Meetchi recovery report</h1>
+<div class="muted">%s &middot; saved in %s</div>
+<h2>%d files recovered (%s)</h2>
+<table class="cards"><tr><th>Kind</th><th>Files</th><th>Size</th></tr>%s</table>
+<p>%s</p>
+<input id="q" placeholder="Search names and folders" oninput="f()">
+<label><input type="checkbox" id="bad" onchange="f()"> Only files that may be damaged</label>
+<table id="t"><thead><tr><th onclick="s(0)">File</th><th onclick="s(1)">Size</th><th onclick="s(2)">Modified</th>
+<th onclick="s(3)">Condition</th></tr></thead><tbody>%s</tbody></table>
+<script>
+function f(){var q=document.getElementById('q').value.toLowerCase(),b=document.getElementById('bad').checked;
+for(var r of document.querySelectorAll('#t tbody tr')){var t=r.cells[0].textContent.toLowerCase();
+r.style.display=(t.indexOf(q)>=0&&(!b||r.className=='bad'))?'':'none';}}
+var dir=1;function s(c){var tb=document.querySelector('#t tbody'),rs=Array.from(tb.rows);dir=-dir;
+rs.sort(function(a,b){var x=c==1?+a.cells[1].dataset.s:a.cells[c].textContent,y=c==1?+b.cells[1].dataset.s:b.cells[c].textContent;
+return (x>y?1:x<y?-1:0)*dir});rs.forEach(function(r){tb.appendChild(r)});}
+</script></body></html>""" % (
+        html.escape(time.strftime("%d %B %Y %H:%M")), html.escape(dest), s["files"], human(s["bytes"]), cats,
+        ("%d files may be damaged (shown in orange)." % len(s["damaged"])) if s["damaged"] else "All recovered files look complete.",
+        "\n".join(body))
+    out = os.path.join(dest, REPORT_NAME)
+    with open(long_path(out), "w", encoding="utf-8") as f:
+        f.write(page)
+    return out
+
+
+def cmd_report(a):
+    p = write_html_report(a.outdir)
+    print("Report: %s" % p)
+
+
+def cmd_duplicates(a):
+    dups = find_duplicates(a.outdir)
+    n = sum(len(c) for _k, c in dups)
+    size = sum(os.path.getsize(c) for _k, cs in dups for c in cs)
+    print("%d files are exact copies of other recovered files (%s)." % (n, human(size)))
+    for keep, copies in dups[:50]:
+        print("  %s" % os.path.relpath(keep, a.outdir))
+        for c in copies:
+            print("    same as: %s" % os.path.relpath(c, a.outdir))
+    if a.move and n:
+        print("Moved %d copies into '%s'." % (move_copies(a.outdir, dups), COPIES_DIR))
 
 
 def run_gui():
@@ -8373,6 +8549,22 @@ TA = {
     "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
     "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
     "Health unknown": "நிலை தெரியவில்லை",
+    "Open the report": "அறிக்கையைத் திற",
+    "Checking for files that are copies of each other\u2026": "ஒன்றின் நகலான கோப்புகளைச் சரிபார்க்கிறது\u2026",
+    "No file was recovered twice.": "எந்தக் கோப்பும் இருமுறை மீட்கப்படவில்லை.",
+    "%d files are exact copies of other recovered files (%s).": "{0} கோப்புகள் மீட்கப்பட்ட மற்ற கோப்புகளின் சரியான நகல்கள் ({1}).",
+    "Move the copies aside": "நகல்களை ஒதுக்கி வை",
+    "Moved %d copies into the '%s' folder.": "{0} நகல்கள் '{1}' கோப்புறைக்கு நகர்த்தப்பட்டன.",
+    "Copies of other files": "மற்ற கோப்புகளின் நகல்கள்",
+    "Hide likely copies (%d)": "நகல்களாக இருக்கக்கூடியவற்றை மறை ({0})",
+    "Photos as thumbnails\u2026": "புகைப்படங்களைச் சிறுபடங்களாகக் காட்டு\u2026",
+    "Photos %d to %d of %d, loading\u2026": "புகைப்படங்கள் {0} முதல் {1} வரை, மொத்தம் {2}, ஏற்றுகிறது\u2026",
+    "Photos %d to %d of %d (page %d of %d)": "புகைப்படங்கள் {0} முதல் {1} வரை, மொத்தம் {2} (பக்கம் {3}/{4})",
+    "Next page  \u203a": "அடுத்த பக்கம்  \u203a",
+    "\u2039  Previous page": "\u2039  முந்தைய பக்கம்",
+    "Click a photo to tick or untick it.": "தேர்வுசெய்ய அல்லது நீக்க ஒரு புகைப்படத்தைக் கிளிக் செய்யவும்.",
+    "(no preview)": "(முன்னோட்டம் இல்லை)",
+    "There are no photos in the list as it is filtered now.": "இப்போதைய வடிகட்டலில் பட்டியலில் புகைப்படங்கள் இல்லை.",
     "This drive is locked with BitLocker. Enter its 48-digit recovery key.":
         "இந்த டிரைவ் BitLocker ஆல் பூட்டப்பட்டுள்ளது. அதன் 48 இலக்க மீட்பு விசையை உள்ளிடவும்.",
     "You can find it in your Microsoft account (aka.ms/myrecoverykey), on a printout, or in a file saved when "
@@ -9565,6 +9757,23 @@ class App:
         self.good_only = tk.BooleanVar(value=False)
         ttk.Checkbutton(flt, text="Hide files that may be damaged", variable=self.good_only,
                         command=self.fill).pack(side="left", padx=self.px(10))
+        self.likely_copies = set()
+        best = {}
+        for i in self.items:
+            if not i["size"]:
+                continue
+            k = (i["name"].lower(), i["size"])
+            rank = (i["deleted"], i["cond"] != "good", len(i["path"]))
+            if k not in best or rank < best[k][0]:
+                if k in best:
+                    self.likely_copies.add(best[k][1]["key"])
+                best[k] = (rank, i)
+            else:
+                self.likely_copies.add(i["key"])
+        self.hide_copies = tk.BooleanVar(value=False)
+        if self.likely_copies:
+            ttk.Checkbutton(flt, text="Hide likely copies (%d)" % len(self.likely_copies), variable=self.hide_copies,
+                            command=self.fill).pack(side="left")
 
         pane = ttk.PanedWindow(b, orient="horizontal")
         pane.pack(fill="both", expand=True, pady=(self.px(4), 0))
@@ -9619,6 +9828,9 @@ class App:
         self.sel_label.pack(side="left", padx=self.px(10))
         if self.source_kind != "ios":
             ttk.Button(bot, text="Deep scan for more\u2026", command=self.deep_from_results).pack(side="right")
+        if pil_available() and any(i["cat"] == "photos" for i in self.items):
+            ttk.Button(bot, text="Photos as thumbnails\u2026", command=self.show_thumbs).pack(side="right",
+                                                                                         padx=self.px(4))
         self.build_folders()
         self.fill()
         self.nav_buttons(back=lambda: self.show("options"), next_text="Recover ticked files  \u203a",
@@ -9662,6 +9874,8 @@ class App:
             if ff and not (i["folder"] == ff or i["folder"].startswith(ff + "/")):
                 continue
             if q and q not in i["path"].lower():
+                continue
+            if self.hide_copies.get() and i["key"] in self.likely_copies:
                 continue
             yield i
 
@@ -9803,6 +10017,119 @@ class App:
             self.pv_name.configure(text=self.pv_name.cget("text") + "\n\n" +
                                    tr("No preview for this type here. Click Open to view it in its usual app."))
 
+    THUMB_PAGE = 30
+
+    def show_thumbs(self):
+        photos = [i for i in self.shown if i["cat"] == "photos"]
+        if not photos:
+            self.mb.showinfo("Meetchi", "There are no photos in the list as it is filtered now.", parent=self.root)
+            return
+        tk, ttk = self.tk, self.ttk
+        w = self.th_win = tk.Toplevel(self.root, bg=self.pal["bg"])
+        w.title(tr("Photos"))
+        w.geometry("%dx%d" % (self.px(980), self.px(700)))
+        self.th_photos, self.th_page, self.th_imgs = photos, 0, []
+        top = ttk.Frame(w, padding=self.px(10))
+        top.pack(fill="x")
+        self.th_lbl = ttk.Label(top, text="", style="H.TLabel")
+        self.th_lbl.pack(side="left")
+        ttk.Button(top, text="Next page  \u203a", command=lambda: self.th_go(1)).pack(side="right")
+        ttk.Button(top, text="\u2039  Previous page", command=lambda: self.th_go(-1)).pack(side="right",
+                                                                                       padx=self.px(4))
+        ttk.Label(w, text="Click a photo to tick or untick it.", style="Muted.TLabel").pack(anchor="w",
+                                                                                          padx=self.px(10))
+        self.th_canvas = tk.Canvas(w, bg=self.pal["bg"], highlightthickness=0)
+        sb = ttk.Scrollbar(w, command=self.th_canvas.yview)
+        self.th_canvas.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.th_canvas.pack(fill="both", expand=True, padx=self.px(10), pady=self.px(6))
+        self.th_grid = ttk.Frame(self.th_canvas)
+        self.th_canvas.create_window((0, 0), window=self.th_grid, anchor="nw")
+        self.th_grid.bind("<Configure>", lambda e: self.th_canvas.configure(scrollregion=self.th_canvas.bbox("all")))
+        w.protocol("WM_DELETE_WINDOW", self.th_close)
+        self.th_load()
+
+    def th_close(self):
+        self.th_win.destroy()
+        self.fill()
+
+    def th_go(self, d):
+        pages = (len(self.th_photos) - 1) // self.THUMB_PAGE + 1
+        np_ = self.th_page + d
+        if 0 <= np_ < pages and not getattr(self, "th_job_running", False):
+            self.th_page = np_
+            self.th_load()
+
+    def th_load(self):
+        import tempfile
+        page = self.th_photos[self.th_page * self.THUMB_PAGE:(self.th_page + 1) * self.THUMB_PAGE]
+        pages = (len(self.th_photos) - 1) // self.THUMB_PAGE + 1
+        self.th_lbl.configure(text=tr("Photos %d to %d of %d, loading\u2026" % (
+            self.th_page * self.THUMB_PAGE + 1, self.th_page * self.THUMB_PAGE + len(page), len(self.th_photos))))
+        for c in self.th_grid.winfo_children():
+            c.destroy()
+        tmp = tempfile.mkdtemp(prefix="meetchi_thumbs_")
+        sel = os.path.join(tmp, "select.txt")
+        with open(sel, "w", encoding="utf-8") as f:
+            f.write("\n".join(i["key"] for i in page) + "\n")
+        out = os.path.join(tmp, "out")
+        cmd = "ios-backup" if self.source_kind == "ios" else "recover"
+        self.th_job_running = True
+        Job([cmd, self.work, out, "--select", sel] + (self.layer_args() if cmd == "recover" else []),
+            is_device(self.work) or any(is_device(x) for x in self.also),
+            lambda code: self.root.after(0, self.th_done, out, page, pages), self.secret)
+
+    def th_done(self, out, page, pages):
+        from PIL import Image, ImageTk
+        self.th_job_running = False
+        if not self.th_win.winfo_exists():
+            return
+        files = {}
+        for r, _d, fs in os.walk(out):
+            for n in fs:
+                if n.endswith(".csv"):
+                    continue
+                rel = os.path.relpath(os.path.join(r, n), out).replace(os.sep, "/")
+                files[rel.split("/", 1)[1] if "/" in rel else rel] = os.path.join(r, n)
+        self.th_lbl.configure(text=tr("Photos %d to %d of %d (page %d of %d)" % (
+            self.th_page * self.THUMB_PAGE + 1, self.th_page * self.THUMB_PAGE + len(page), len(self.th_photos),
+            self.th_page + 1, pages)))
+        self.th_imgs = []
+        cols = 5
+        size = self.px(150)
+        for n, item in enumerate(page):
+            cell = self.ttk.Frame(self.th_grid, padding=self.px(4))
+            cell.grid(row=n // cols, column=n % cols, sticky="n")
+            p = files.get(item["key"])
+            img = None
+            if p:
+                try:
+                    im = Image.open(p)
+                    im.draft("RGB", (size * 2, size * 2))
+                    im.thumbnail((size, size))
+                    img = ImageTk.PhotoImage(im)
+                    self.th_imgs.append(img)
+                except Exception:
+                    img = None
+            lab = self.ttk.Label(cell, image=img, text="" if img else tr("(no preview)"), compound="top", width=18)
+            lab.pack()
+            mark = self.ttk.Label(cell, text="", wraplength=size)
+            mark.pack()
+
+            def refresh(mark=mark, item=item):
+                mark.configure(text=("\u2611 " if item["key"] in self.checked else "\u2610 ") + item["name"][:28])
+
+            def click(_e, item=item, refresh=refresh):
+                if item["key"] in self.checked:
+                    self.checked.discard(item["key"])
+                else:
+                    self.checked.add(item["key"])
+                refresh()
+                self.count()
+            refresh()
+            for wdg in (lab, mark, cell):
+                wdg.bind("<Button-1>", click)
+
     def open_preview(self):
         if getattr(self, "pv_file", None):
             open_in_file_manager(self.pv_file)
@@ -9874,12 +10201,63 @@ class App:
         ttk.Button(btns, text="Recover from another drive", command=self.restart).pack(side="left",
                                                                                       padx=self.px(8))
         ttk.Button(btns, text="Repair a video\u2026", command=self.repair_video_ui).pack(side="left")
+        try:
+            self.report_path = write_html_report(dest)
+            ttk.Button(btns, text="Open the report", command=lambda: open_in_file_manager(self.report_path)).pack(
+                side="left", padx=self.px(8))
+        except Exception:
+            self.report_path = None
+        self.dup_row = ttk.Frame(b)
+        self.dup_row.pack(anchor="w", pady=(self.px(12), 0))
+        self.dup_lbl = ttk.Label(self.dup_row, text="Checking for files that are copies of each other\u2026",
+                                 style="Muted.TLabel")
+        self.dup_lbl.pack(side="left")
+        self.start_dup_check(dest)
         need = os.path.join(dest, "Carved", "Videos", "Need repair")
         if os.path.isdir(need):
             ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
                 "Some videos found by the deep scan have lost their index and won't play. They are in "
                 "Carved/Videos/Need repair. Use 'Repair a video' with a video from the same phone or camera that "
                 "does play.")).pack(anchor="w", pady=(self.px(10), 0))
+
+    def start_dup_check(self, dest):
+        import threading
+        res = {}
+
+        def work():
+            try:
+                res["d"] = find_duplicates(dest)
+            except Exception as e:
+                res["e"] = e
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+
+        def wait():
+            if self.step != "finish" or not self.dup_lbl.winfo_exists():
+                return
+            if t.is_alive():
+                self.root.after(400, wait)
+                return
+            dups = res.get("d") or []
+            n = sum(len(c) for _k, c in dups)
+            if not n:
+                self.dup_lbl.configure(text="No file was recovered twice.")
+                return
+            size = sum(os.path.getsize(c) for _k, cs in dups for c in cs if os.path.exists(c))
+            self.dup_lbl.configure(text="%d files are exact copies of other recovered files (%s)." % (n, human(size)),
+                                   style="TLabel")
+
+            def move():
+                moved = move_copies(dest, dups)
+                try:
+                    write_html_report(dest)
+                except Exception:
+                    pass
+                self.dup_lbl.configure(text="Moved %d copies into the '%s' folder." % (moved, tr(COPIES_DIR)))
+                mv.destroy()
+            mv = self.ttk.Button(self.dup_row, text="Move the copies aside", command=move)
+            mv.pack(side="left", padx=self.px(8))
+        self.root.after(400, wait)
 
     def repair_video_ui(self):
         import threading
@@ -10100,6 +10478,13 @@ def main():
     p.add_argument("reference", help="a video that plays, made by the same camera or phone with the same settings")
     p.add_argument("out")
     p.set_defaults(fn=cmd_repair_video)
+    p = sp.add_parser("report", help="write an HTML page summarising a recovery folder")
+    p.add_argument("outdir")
+    p.set_defaults(fn=cmd_report)
+    p = sp.add_parser("duplicates", help="find recovered files that are exact copies of each other")
+    p.add_argument("outdir")
+    p.add_argument("--move", action="store_true", help="move the copies into a 'Copies of other files' folder")
+    p.set_defaults(fn=cmd_duplicates)
     p = sp.add_parser("version", help="show the version and which optional parts are available")
     p.set_defaults(fn=cmd_version)
 

@@ -84,7 +84,7 @@ def tick():
         elif s == 7:
             shot("5_finish.png")
             files = [os.path.join(r, n) for r, _, fs in os.walk(dest) for n in fs
-                     if not n.endswith(".csv") and not n.startswith(".")]
+                     if not n.endswith((".csv", ".html")) and not n.startswith(".")]
             print("finish summary:", app.body.winfo_children()[0].cget("text"), "| files on disk:", len(files))
             print("session cleared:", not os.path.exists(app.session_file()))
             if broken:

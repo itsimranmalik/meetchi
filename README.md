@@ -125,6 +125,8 @@ The last screen sums up what was recovered and lists any files that may be damag
 
 ![Done](docs/finish-window.png)
 
+On the "Choose files" step you can see photos as thumbnails and hide likely copies. At the end, Meetchi writes a report page you can search, and offers to move aside files that were recovered more than once.
+
 Meetchi keeps the computer awake during long jobs and lets you know when it has finished. If a job is stopped or the computer restarts, it offers to carry on next time.
 
 ### Languages, appearance and drive health
@@ -171,6 +173,8 @@ python meetchi.py recover DISK1 OUTDIR --also DISK2 --also DISK3    a NAS or RAI
 python meetchi.py recover DISK OUTDIR --search-lost   also look for deleted partitions and reformatted file systems
 python meetchi.py repair-video BROKEN.mp4 GOOD.mp4 FIXED.mp4   rebuild a video that won't play
 python meetchi.py recover DISK OUTDIR --recovery-key 123456-...  unlock a BitLocker drive (or leave it out to be asked)
+python meetchi.py report OUTDIR              an HTML page summarising a recovery
+python meetchi.py duplicates OUTDIR --move   move files recovered more than once into one folder
 python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 

@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.13
+
+* **Photos as thumbnails:** on the "Choose files" step, "Photos as thumbnails…" shows the photos in the list as pictures, 30 at a time. Click one to tick or untick it. It follows the current filters and search.
+* **Copies:**
+  * On the "Choose files" step, "Hide likely copies" hides files with the same name and size as one shown elsewhere. Meetchi keeps the best one: an existing file rather than a deleted one, and an undamaged one first.
+  * After recovering, Meetchi checks for files that are exact copies of each other, by their content. It offers to move the copies into a "Copies of other files" folder, keeping the copy outside the Deleted, Carved and Snapshots folders. Nothing is deleted.
+  * From a terminal: `meetchi duplicates OUTDIR [--move]`.
+* **Report:** every recovery now ends with "Meetchi report.html" in the results folder, opened from the finish screen. It shows the totals by kind and lists every file with its size, date and condition, linked to the file. You can search it, sort it, and show only the files that may be damaged.
+  * From a terminal: `meetchi report OUTDIR`.
+* **`meetchi version`** shows the version and which optional parts are included. The app builds print it, so every release confirms that it includes fast encryption, Zstandard and picture previews on Windows, macOS and Linux.
+
 ## 1.12
 
 * **Encrypted iPhone and iPad backups:** Meetchi now opens backups protected with a password ("Encrypt local backup" in iTunes or Finder). The window asks for the password, and you can try again if it's wrong. From a terminal, Meetchi asks, or use `--password`.
