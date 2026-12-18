@@ -11,15 +11,21 @@ jobs:
         run: |
           set -x
           mkdir -p work out
-          for FS in APFS "Case-sensitive APFS" JHFS+; do
+          for FS in APFS "Case-sensitive APFS" JHFS+ bigAPFS bigJHFS+; do
+            mode=small; real="$FS"
+            case "$FS" in big*) mode=big; real="${FS#big}";; esac
             tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')
-            hdiutil create -size 120m -fs "$FS" -volname MTest -layout GPTSPUD -type UDIF "work/$tag.dmg"
+            hdiutil create -size 160m -fs "$real" -volname MTest -layout GPTSPUD -type UDIF "work/$tag.dmg"
             dev=$(hdiutil attach -nobrowse "work/$tag.dmg" | awk '/MTest/{print $1}' | tail -1)
-            python3 tests/mac_populate.py /Volumes/MTest "out/$tag.json" 7
+            python3 tests/mac_populate.py /Volumes/MTest "out/$tag.json" 7 $mode
             if [ "$tag" = "APFS" ]; then
-              cont=$(diskutil info -plist /Volumes/MTest | plutil -extract APFSContainerReference raw - || true)
-              diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" || true
-              ls /Volumes
+              { diskutil info /Volumes/MTest; } > out/notes.txt 2>&1
+              cont=$(diskutil info -plist /Volumes/MTest | plutil -extract APFSContainerReference raw - 2>>out/notes.txt)
+              echo "container: $cont" >> out/notes.txt
+              diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" >> out/notes.txt 2>&1
+              echo secret > /Volumes/Secret/secret.txt 2>>out/notes.txt
+              ls /Volumes >> out/notes.txt
+              hdiutil detach /Volumes/Secret >> out/notes.txt 2>&1 || true
             fi
             hdiutil detach /Volumes/MTest || true
             hdiutil detach "$dev" -force || true

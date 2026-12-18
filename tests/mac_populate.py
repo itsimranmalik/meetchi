@@ -56,6 +56,25 @@ try:
 except Exception as e:
     m["notes"].append("no compression: %s" % e)
 
+big = len(sys.argv) > 4 and sys.argv[4] == "big"
+if big:
+    for i in range(3000):
+        rel = "Many/folder %03d/a fairly long file name for testing %04d.txt" % (i % 150, i)
+        m["keep"][rel] = make(rel, rnd.randint(0, 9000))
+    # one file in many pieces: 40 files grown together in 4 KiB steps
+    hs = [hashlib.sha256() for _ in range(6)]
+    ps = [os.path.join(root, "Pieces/piece %d.bin" % k) for k in range(6)]
+    os.makedirs(os.path.dirname(ps[0]), exist_ok=True)
+    fs = [open(p_, "wb") for p_ in ps]
+    for i in range(60):
+        for k, f in enumerate(fs):
+            x = blob(4096 * (1 + (i + k) % 3))
+            f.write(x); f.flush(); os.fsync(f.fileno())
+            hs[k].update(x)
+    for k, f in enumerate(fs):
+        f.close()
+        m["keep"]["Pieces/piece %d.bin" % k] = hs[k].hexdigest()
+
 # files to delete
 for i in range(1, 9):
     rel = "ToDelete/old photo %d.jpg" % i
@@ -66,6 +85,15 @@ for rel in m["deleted"]:
     os.remove(os.path.join(root, rel))
 subprocess.run(["sync"])
 time.sleep(3)
+if big:                       # more activity afterwards, so older checkpoints get reused
+    for i in range(30):
+        t = os.path.join(root, "tmp%d.dat" % i)
+        with open(t, "wb") as f:
+            f.write(blob(8192))
+        subprocess.run(["sync"])
+        os.remove(t)
+        subprocess.run(["sync"])
+        time.sleep(0.4)
 with open(manifest, "w", encoding="utf-8") as f:
     json.dump(m, f, ensure_ascii=False, indent=1)
 print("files kept %d, deleted %d, notes %s" % (len(m["keep"]), len(m["deleted"]), m["notes"]))

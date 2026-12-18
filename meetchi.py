@@ -645,8 +645,8 @@ def detect_fs(src, off, size):
         return "ext2/3/4", off
     if src.read(off + 32, 4) == b"NXSB":
         return "APFS", off
-    if hfs_find(src, off) is not None:
-        return ("HFSX" if src.read(hfs_find(src, off) + 1024, 2) == b"HX" else "HFS+"), off
+    if hfs_find(src, off, size) is not None:
+        return ("HFSX" if b"HX" in (src.read(off + 1024, 2), src.read(off + (size or 0) - 1024, 2)) else "HFS+"), off
     if size and size > 1024:                   # damaged NTFS boot sector: try the backup copy
         for back in (off + size - 512, off + size - 4096):
             if ntfs_boot_ok(src.read(back, 512)):
@@ -708,6 +708,8 @@ def find_partitions(src):
             parts.append({"start": 0, "size": src.size, "type": "No partition table"})
     for p in parts:
         p["fs"], p["boot"] = detect_fs(src, p["start"], p["size"])
+        if p["fs"] == "unknown" and "Mac APFS" in p["type"]:
+            p["fs"] = "APFS"                 # damaged start; the reader will look for surviving copies
     return parts
 
 
@@ -759,6 +761,13 @@ def cmd_scan(a):
             print("    primary boot sector damaged, backup found at offset %d" % p["boot"])
         if p["fs"] in ENCRYPTED_HELP:
             print("    " + ENCRYPTED_HELP[p["fs"]])
+        if p["fs"] == "APFS":
+            try:
+                for v in APFS(src, p["start"]).volumes():
+                    print("    volume '%s'%s, %s used%s" % (v.name, (" (%s)" % v.role_name) if v.role_name else "",
+                                                       human(v.used), ", FileVault encrypted" if v.encrypted else ""))
+            except ValueError as e:
+                print("    container damaged (%s); 'recover --thorough' rebuilds it from what's left" % e)
         if p["fs"].startswith("ext"):
             try:
                 if is_mch(Ext4(src, p["start"])):
@@ -775,7 +784,7 @@ def cmd_scan(a):
                 a.image, v["start"], v["boot"]))
         if not vols:
             print("No NTFS volumes found. Use 'carve' to pull files out by signature.")
-    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT")) for p in parts):
+    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS")) for p in parts):
         print("\nNo readable volume. Try 'scan --deep', or 'carve'.")
 
 
@@ -2357,6 +2366,72 @@ def _zlib_block(b):
     return zlib.decompress(b)
 
 
+def lzvn_decode(src, size):
+    """Apple LZVN (used by macOS file compression)."""
+    out = bytearray()
+    i, n, d = 0, len(src), 0
+    while i < n and len(out) < size:
+        op = src[i]
+        lit = match = 0
+        if op == 0x06:                                   # end of stream
+            break
+        if op in (0x0E, 0x16):                           # nop
+            i += 1
+            continue
+        if op >= 0xE0:
+            if op == 0xE0:                               # large literal
+                lit, i = src[i + 1] + 16, i + 2
+            elif op < 0xF0:                              # small literal
+                lit, i = op & 0x0F, i + 1
+            elif op == 0xF0:                             # large match, previous distance
+                match, i = src[i + 1] + 16, i + 2
+            else:                                        # small match, previous distance
+                match, i = op & 0x0F, i + 1
+        elif 0xA0 <= op < 0xC0:                          # medium distance
+            b12 = src[i + 1] | src[i + 2] << 8
+            lit = (op >> 3) & 3
+            match = ((op & 7) << 2 | (b12 & 3)) + 3
+            d = b12 >> 2
+            i += 3
+        elif 0x70 <= op < 0x80 or (op < 0x40 and op & 7 == 6):
+            raise ValueError("bad LZVN data")
+        else:
+            lit, match = op >> 6, ((op >> 3) & 7) + 3
+            low = op & 7
+            if low == 6:                                 # previous distance
+                i += 1
+            elif low == 7:                               # large distance
+                d = src[i + 1] | src[i + 2] << 8
+                i += 3
+            else:                                        # small distance
+                d = low << 8 | src[i + 1]
+                i += 2
+        if lit:
+            out += src[i:i + lit]
+            i += lit
+        if match:
+            if not 0 < d <= len(out):
+                raise ValueError("bad LZVN distance")
+            start = len(out) - d
+            if d >= match:
+                out += out[start:start + match]
+            else:
+                for k in range(match):
+                    out.append(out[start + k])
+    return bytes(out[:size])
+
+
+def _lzvn_chunks(rsrc, size):
+    count = (size + 65535) // 65536
+    offs = [u32(rsrc, 4 * k) for k in range(count + 1)]
+    parts = []
+    for k in range(count):
+        c = rsrc[offs[k]:offs[k + 1]]
+        want = min(65536, size - 65536 * k)
+        parts.append(c[1:1 + want] if c[:1] == b"\x06" else lzvn_decode(c, want))
+    return b"".join(parts)
+
+
 def decmpfs_decode(hdr, rsrc_reader):
     """Returns (data, None) or (None, reason). hdr is the com.apple.decmpfs attribute."""
     if len(hdr) < 16 or hdr[:4] != b"fpmc":
@@ -2369,8 +2444,13 @@ def decmpfs_decode(hdr, rsrc_reader):
             data = _zlib_block(hdr[16:])
         elif kind == 4:
             data = b"".join(_zlib_block(c) for c in _decmpfs_chunks(rsrc_reader()))
+        elif kind == 7:
+            body = hdr[16:]
+            data = body[1:] if body[:1] == b"\x06" else lzvn_decode(body, size)
+        elif kind == 8:
+            data = _lzvn_chunks(rsrc_reader(), size)
         else:
-            names = {7: "LZVN", 8: "LZVN", 11: "LZFSE", 12: "LZFSE", 5: "sparse", 9: "raw", 10: "raw"}
+            names = {11: "LZFSE", 12: "LZFSE", 5: "sparse", 9: "raw", 10: "raw"}
             if kind in (9, 10):          # stored uncompressed, inline or in the resource fork
                 raw = hdr[16:] if kind == 9 else rsrc_reader()
                 if kind == 10:
@@ -2476,23 +2556,27 @@ class ApfsTable:
 
 
 class APFS:
-    def __init__(self, src, start):
+    def __init__(self, src, start, size=None):
+        """size: the partition size, used when the container's first block is destroyed."""
         self.src, self.start = src, start
-        b0 = src.read(start, 4096)
-        if b0[32:36] != b"NXSB":
-            raise ValueError("not an APFS container")
-        self.bs = u32(b0, 36)
-        if self.bs not in (4096, 8192, 16384, 32768, 65536):
-            raise ValueError("unusual APFS block size %d" % self.bs)
-        self.blocks = u64(b0, 40)
-        self.vol_size = self.bs * self.blocks
         self.bad = 0
-        self.checkpoints = self._superblocks()
-        if not self.checkpoints:
-            raise ValueError("no undamaged APFS container superblock")
-        self.nx = self.checkpoints[0]
-        self.xid = u64(self.nx, 16)
         self.kind = "APFS"
+        b0 = src.read(start, 4096)
+        if b0[32:36] == b"NXSB" and u32(b0, 36) in (4096, 8192, 16384, 32768, 65536):
+            self.bs, self.blocks = u32(b0, 36), u64(b0, 40)
+        elif size:
+            self.bs, self.blocks = 4096, size // 4096
+        else:
+            raise ValueError("not an APFS container")
+        self.vol_size = self.bs * self.blocks
+        self.checkpoints = self._superblocks()
+        if not self.checkpoints and not size:
+            raise ValueError("no undamaged APFS container superblock")
+        self.nx = self.checkpoints[0] if self.checkpoints else None
+        if self.nx is not None:
+            self.bs, self.blocks = u32(self.nx, 36), u64(self.nx, 40)
+            self.vol_size = self.bs * self.blocks
+        self.xid = u64(self.nx, 16) if self.nx is not None else 0
 
     def read_block(self, n, count=1):
         return self.src.read(self.start + n * self.bs, self.bs * count)
@@ -2511,7 +2595,14 @@ class APFS:
         b = self.obj(0)
         if b is not None and b[32:36] == b"NXSB":
             found[u64(b, 16)] = b
-        nx = b or self.read_block(0)
+        nx = b
+        if nx is None:                       # first block damaged: look for checkpoint copies near the start
+            data = self.read_block(0, min(self.blocks, 16384))
+            for i in range(1, len(data) // self.bs):
+                blk = data[i * self.bs:(i + 1) * self.bs]
+                if blk[32:36] == b"NXSB" and fletcher64_ok(blk):
+                    found[u64(blk, 16)] = blk
+            return [found[x] for x in sorted(found, reverse=True)]
         base, count = u64(nx, 112), u32(nx, 104)
         if not base >> 63 and 0 < count < 1 << 16:
             data = self.read_block(base, count)
@@ -2594,6 +2685,8 @@ class APFS:
 
     def volumes(self, nx=None):
         nx = nx or self.nx
+        if nx is None:
+            return []
         r = self.resolver(self.omap(u64(nx, 160)), u64(nx, 16))
         out = []
         for i in range(min(u32(nx, 180), 100)):
@@ -2810,9 +2903,9 @@ def apfs_deep_tables(c, hashed=True, progress=True):
     return t
 
 
-def recover_apfs(src, start, outdir, vi, a, exts):
+def recover_apfs(src, start, outdir, vi, a, exts, size=None):
     try:
-        c = APFS(src, start)
+        c = APFS(src, start, size)
     except ValueError as e:
         print("  cannot open APFS: %s" % e)
         return vi, []
@@ -2899,11 +2992,13 @@ def recover_apfs(src, start, outdir, vi, a, exts):
 
 # ---- HFS+ (Macs before 2017, Time Machine disks before macOS 11, many old external drives)
 
-def hfs_find(src, off):
+def hfs_find(src, off, size=None):
     """Offset of the HFS+ volume, also inside an old HFS wrapper. None if none."""
     h = src.read(off + 1024, 512)
     if h[:2] in (b"H+", b"HX"):
         return off
+    if size and src.read(off + size - 1024, 2) in (b"H+", b"HX"):
+        return off                                   # main header damaged, backup copy at the end
     if h[:2] == b"BD" and h[124:126] in (b"H+", b"HX"):
         blk = be32(h, 20)
         first = be16(h, 28)
@@ -2912,12 +3007,15 @@ def hfs_find(src, off):
 
 
 class HFSPlus:
-    def __init__(self, src, start):
-        base = hfs_find(src, start)
+    def __init__(self, src, start, size=None):
+        base = hfs_find(src, start, size)
         if base is None:
             raise ValueError("not an HFS+ volume")
         self.src, self.start = src, base
         h = src.read(base + 1024, 512)
+        if h[:2] not in (b"H+", b"HX"):
+            h = src.read(base + size - 1024, 512)
+            print("  main volume header is damaged; using the backup copy")
         self.h = h
         self.bs = be32(h, 40)
         if self.bs < 512 or self.bs & (self.bs - 1):
@@ -3034,7 +3132,7 @@ class HFSPlus:
         joff, jsize = be64(info, 36), be64(info, 44)
         if not jsize or jsize > 1 << 31:
             return
-        if be32(info, 0) & 1:            # journal on another device
+        if be32(info, 0) & 2:            # journal on another device
             return
         piece = 8 << 20
         pos = 0
@@ -3122,9 +3220,9 @@ class HFSPlus:
         return out
 
 
-def recover_hfs(src, start, outdir, vi, a, exts):
+def recover_hfs(src, start, outdir, vi, a, exts, size=None):
     try:
-        fs = HFSPlus(src, start)
+        fs = HFSPlus(src, start, size)
     except ValueError as e:
         print("  cannot open HFS+: %s" % e)
         return vi, []
@@ -3303,7 +3401,7 @@ def cmd_recover(a):
     for v in vols:
         if v.get("fs") in ("APFS", "HFS+", "HFSX"):
             fn = recover_apfs if v["fs"] == "APFS" else recover_hfs
-            vn, svs = fn(src, v["start"], a.outdir, vn, a, exts)
+            vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"))
             for sv in svs:
                 grand["files"] += sv.files
                 grand["bytes"] += sv.bytes

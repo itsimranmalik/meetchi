@@ -14,7 +14,7 @@ for rep in glob.glob(os.path.join(out, "Volume*_report.csv")):
             got.setdefault(("failed", nf(r["Path"])), r["Saved as"] + " " + r["Condition"])
             continue
         parts = nf(r["Path"]).split("/")
-        h = hashlib.sha256(open(os.path.join(out, saved), "rb").read()).hexdigest()
+        h = hashlib.sha256(open(os.path.join(out, vol, saved), "rb").read()).hexdigest()
         got[(parts[0], "/".join(parts[1:]))] = (h, r["Condition"])
 ok = bad = miss = 0
 for rel, h in m["keep"].items():
