@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.10"
+VERSION = "1.11"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -5225,7 +5225,133 @@ def carve_isobmff(z):
         ext = "mp4"
     if ext in ("heic", "avif"):
         return (j, ext) if b"meta" in seen else None
+    if b"mdat" in seen and b"moov" not in seen and ext in ("mp4", "mov", "3gp"):
+        return j, ext, "no index: won't play until repaired (Repair a video)"
     return (j, ext) if b"moov" in seen and b"mdat" in seen else None
+
+
+TIFF_TYPE_SIZE = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4,
+                  16: 8, 17: 8, 18: 8}
+
+
+def tiff_extent(get, limit):
+    """(end of the file, make, has DNG tag) for a TIFF-based file (TIFF, DNG and most camera RAW)."""
+    h = get(0, 16)
+    if not h or len(h) < 8:
+        return None
+    if h[:2] == b"II":
+        u16_, u32_ = u16, u32
+    elif h[:2] == b"MM":
+        u16_, u32_ = be16, be32
+    else:
+        return None
+    end = 8
+    make = b""
+    dng = False
+    data_blocks = 0
+    todo = [u32_(h, 4)]
+    seen = set()
+    while todo and len(seen) < 64:
+        off = todo.pop()
+        if off in seen or not 8 <= off < limit:
+            continue
+        seen.add(off)
+        cnt_b = get(off, 2)
+        if not cnt_b or len(cnt_b) < 2:
+            continue
+        n = u16_(cnt_b, 0)
+        if not 0 < n < 1000:
+            continue
+        ifd = get(off, 2 + 12 * n + 4)
+        if not ifd or len(ifd) < 2 + 12 * n + 4:
+            continue
+        end = max(end, off + 2 + 12 * n + 4)
+        offs, counts = {}, {}
+        for i in range(n):
+            e = 2 + 12 * i
+            tag, typ, cnt = u16_(ifd, e), u16_(ifd, e + 2), u32_(ifd, e + 4)
+            size = TIFF_TYPE_SIZE.get(typ, 1) * cnt
+            if size > 4:
+                vo = u32_(ifd, e + 8)
+                if vo + size <= limit:
+                    end = max(end, vo + size)
+                vals_raw = get(vo, min(size, 4096)) if tag in (0x111, 0x117, 0x144, 0x145, 0x14A) else b""
+            else:
+                vo = None
+                vals_raw = ifd[e + 8:e + 12]
+            if tag in (0x111, 0x117, 0x144, 0x145, 0x14A, 0x201, 0x202, 0x8769, 0x8825, 0xA005):
+                w = 2 if typ == 3 else 4
+                rd = u16_ if w == 2 else u32_
+                vals = [rd(vals_raw, w * k) for k in range(min(cnt, len(vals_raw) // w))]
+                if tag in (0x111, 0x144, 0x201):
+                    offs[tag] = vals
+                elif tag in (0x117, 0x145, 0x202):
+                    counts[tag] = vals
+                else:
+                    todo += vals
+            if tag == 0x10F and vo is not None:
+                make = get(vo, min(cnt, 64)) or b""
+            elif tag == 0x10F:
+                make = ifd[e + 8:e + 8 + cnt]
+            if tag == 0xC612:
+                dng = True
+        for a_, b_ in ((0x111, 0x117), (0x144, 0x145), (0x201, 0x202)):
+            for o, c in zip(offs.get(a_, []), counts.get(b_, [])):
+                if o + c <= limit:
+                    end = max(end, o + c)
+                    data_blocks += 1
+        nxt = u32_(ifd, 2 + 12 * n)
+        if nxt:
+            todo.append(nxt)
+    if not data_blocks:
+        return None
+    return end, make, dng
+
+
+def carve_tiff(z):
+    h = z.get(0, 12)
+    if not h:
+        return None
+    r = tiff_extent(z.get, z.n)
+    if r is None:
+        return None
+    end, make, dng = r
+    mk = make.split(b"\0")[0].strip().upper()
+    if h[8:10] == b"CR":
+        ext = "cr2"
+    elif h[:4] in (b"IIRO", b"IIRS", b"MMOR"):
+        ext = "orf"
+    elif h[:4] == b"IIU\x00":
+        ext = "rw2"
+    elif dng:
+        ext = "dng"
+    elif mk.startswith(b"NIKON"):
+        ext = "nef"
+    elif mk.startswith(b"SONY"):
+        ext = "arw"
+    elif mk.startswith(b"PENTAX") or mk.startswith(b"RICOH"):
+        ext = "pef"
+    elif mk.startswith(b"SAMSUNG"):
+        ext = "srw"
+    elif mk.startswith(b"CANON"):
+        ext = "cr2"
+    else:
+        ext = "tif"
+    if end < 512:
+        return None
+    return end, ext
+
+
+def carve_raf(z):
+    h = z.get(0, 108)
+    if not h or not h.startswith(b"FUJIFILMCCD-RAW"):
+        return None
+    end = 108
+    for o in (84, 92, 100):
+        a_, n = be32(h, o), be32(h, o + 4)
+        if a_ and n and a_ + n <= z.n:
+            end = max(end, a_ + n)
+    return (end, "raf") if end > 4096 else None
 
 
 def carve_pdf(z):
@@ -5416,13 +5542,578 @@ CARVERS = [
     (b"SQLite format 3\x00", 0, "sqlite", carve_sqlite, 4 << 30),
     (b"7z\xbc\xaf\x27\x1c", 0, "7z", carve_7z, 64 << 30),
     (b"ID3", 0, "mp3", carve_mp3, 200 * MiB),
+    (b"II*\x00", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"MM\x00*", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"IIRO", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"IIRS", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"MMOR", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"IIU\x00", 0, "tiff", carve_tiff, 500 * MiB),
+    (b"FUJIFILMCCD-RAW", 0, "raf", carve_raf, 500 * MiB),
 ]
 TYPE_GROUPS = {"jpg": ["jpg"], "png": ["png"], "gif": ["gif"], "bmp": ["bmp"],
                "wav": ["riff"], "avi": ["riff"], "webp": ["riff"],
                "mp4": ["mp4"], "mov": ["mp4"], "heic": ["mp4"], "m4a": ["mp4"], "3gp": ["mp4"],
                "pdf": ["pdf"], "zip": ["zip"], "docx": ["zip"], "xlsx": ["zip"], "pptx": ["zip"],
                "doc": ["ole"], "xls": ["ole"], "ppt": ["ole"], "sqlite": ["sqlite"], "7z": ["7z"],
-               "mp3": ["mp3"]}
+               "mp3": ["mp3"], "tif": ["tiff"], "tiff": ["tiff"], "raw": ["tiff", "raf", "mp4"],
+               "dng": ["tiff"], "cr2": ["tiff"], "cr3": ["mp4"], "nef": ["tiff"], "arw": ["tiff"], "orf": ["tiff"],
+               "rw2": ["tiff"], "pef": ["tiff"], "srw": ["tiff"], "raf": ["raf"]}
+
+
+# --------------------------------------------------------------------------
+# video repair: MP4/MOV files whose index (moov) is missing, e.g. a recording
+# cut off by a flat battery, or a video carved from a damaged drive
+# --------------------------------------------------------------------------
+
+MP4_CONTAINERS = {b"moov", b"trak", b"mdia", b"minf", b"stbl", b"dinf", b"edts", b"udta"}
+
+
+def mp4_children(data, start=0, end=None):
+    """[(type, payload start, payload end, box start)] of the boxes in data[start:end]."""
+    end = len(data) if end is None else end
+    out = []
+    p = start
+    while p + 8 <= end:
+        size, typ = be32(data, p), data[p + 4:p + 8]
+        hdr = 8
+        if size == 1:
+            size, hdr = be64(data, p + 8), 16
+        elif size == 0:
+            size = end - p
+        if size < hdr or p + size > end:
+            break
+        out.append((typ, p + hdr, p + size, p))
+        p += size
+    return out
+
+
+def mp4_find(data, path, start=0, end=None):
+    """Payload (start, end) of the first box along a path like [b"moov", b"mvhd"]."""
+    for typ, s, e, _b in mp4_children(data, start, end):
+        if typ == path[0]:
+            return (s, e) if len(path) == 1 else mp4_find(data, path[1:], s, e)
+    return None
+
+
+def mp4_box(typ, payload):
+    if len(payload) + 8 < 1 << 32:
+        return be32b(len(payload) + 8) + typ + payload
+    return be32b(1) + typ + (len(payload) + 16).to_bytes(8, "big") + payload
+
+
+def be32b(v):
+    return int(v).to_bytes(4, "big")
+
+
+def _top_boxes(f, size):
+    """Top level boxes of a file: [(type, offset, size, header length)]."""
+    out = []
+    p = 0
+    while p + 8 <= size:
+        f.seek(p)
+        h = f.read(16)
+        sz, typ = be32(h, 0), h[4:8]
+        hl = 8
+        if sz == 1 and len(h) >= 16:
+            sz, hl = be64(h, 8), 16
+        elif sz == 0:
+            sz = size - p
+        if sz < hl or not re.match(rb"^[A-Za-z0-9 \xa9_-]{4}$", typ):
+            break
+        out.append((typ, p, min(sz, size - p), hl))
+        p += sz
+    return out
+
+
+class RefTrack:
+    def __init__(self, moov, s, e):
+        self.raw = moov[s - 8:e] if be32(moov, s - 8) == e - s + 8 else None
+        self.box = (s, e)
+        md = mp4_find(moov, [b"mdia", b"mdhd"], s, e)
+        v = moov[md[0]]
+        self.timescale = be32(moov, md[0] + (20 if v == 1 else 12))
+        hd = mp4_find(moov, [b"mdia", b"hdlr"], s, e)
+        self.handler = moov[hd[0] + 8:hd[0] + 12]
+        st = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"stsd"], s, e)
+        self.stsd = moov[st[0]:st[1]]
+        self.codec = self.stsd[12:16]
+        entry = self.stsd[8:]
+        self.channels = be16(entry, 24) if self.handler == b"soun" else 0
+        self.bits = be16(entry, 26) if self.handler == b"soun" else 0
+        self.rate = be32(entry, 32) >> 16 if self.handler == b"soun" else 0
+        tt = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"stts"], s, e)
+        self.delta = be32(moov, tt[0] + 12) if tt and be32(moov, tt[0] + 4) else 1
+        sz = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"stsz"], s, e)
+        self.sizes = []
+        if sz:
+            fixed, n = be32(moov, sz[0] + 4), be32(moov, sz[0] + 8)
+            self.sizes = [fixed] * min(n, 4096) if fixed else [be32(moov, sz[0] + 12 + 4 * i) for i in range(min(n, 4096))]
+        self.has_ctts = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"ctts"], s, e) is not None
+        self.moov, self.s, self.e = moov, s, e
+        self.starts, self.ends = set(), set()      # first two bytes and last byte of real frames
+        self.chunk_bytes = 0                       # usual size of a sound chunk (PCM)
+        sc = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"stsc"], s, e)
+        szb = mp4_find(moov, [b"mdia", b"minf", b"stbl", b"stsz"], s, e)
+        if sc and szb and be32(moov, szb[0] + 4):
+            import math
+            per = {be32(moov, sc[0] + 12 + 12 * i) for i in range(min(be32(moov, sc[0] + 4), 4096))}
+            g = 0
+            for v in per:
+                g = math.gcd(g, v)
+            self.chunk_bytes = g * be32(moov, szb[0] + 4)
+
+    def sample_offsets(self, limit=4000):
+        """[(file offset, size)] of the reference's own samples."""
+        m, s, e = self.moov, self.s, self.e
+        base = [b"mdia", b"minf", b"stbl"]
+        co = mp4_find(m, base + [b"stco"], s, e)
+        wide = co is None
+        co = co or mp4_find(m, base + [b"co64"], s, e)
+        sc = mp4_find(m, base + [b"stsc"], s, e)
+        if not co or not sc or not self.sizes:
+            return []
+        nch = be32(m, co[0] + 4)
+        chunks = [be64(m, co[0] + 8 + 8 * i) if wide else be32(m, co[0] + 8 + 4 * i) for i in range(min(nch, limit))]
+        runs = [(be32(m, sc[0] + 8 + 12 * i), be32(m, sc[0] + 12 + 12 * i)) for i in range(be32(m, sc[0] + 4))]
+        out, si = [], 0
+        for ci, off in enumerate(chunks):
+            per = 1
+            for first, n in runs:
+                if first - 1 <= ci:
+                    per = n
+            for _ in range(per):
+                if si >= len(self.sizes):
+                    return out
+                out.append((off, self.sizes[si]))
+                off += self.sizes[si]
+                si += 1
+        return out
+
+    def learn(self, f):
+        for off, size in self.sample_offsets()[:3000]:
+            if size < 3:
+                continue
+            f.seek(off)
+            b = f.read(size)
+            self.starts.add(b[:2])
+            self.ends.add(b[-1])
+
+    @property
+    def video_kind(self):
+        if self.codec in (b"avc1", b"avc3"):
+            return "h264"
+        if self.codec in (b"hvc1", b"hev1"):
+            return "hevc"
+        return None
+
+
+def _nal_ok(d, p, kind, end):
+    if p + 6 > end:
+        return False
+    ln = be32(d, p)
+    if not 2 <= ln <= end - p - 4 or ln > 64 << 20:
+        return False
+    h = d[p + 4]
+    if h & 0x80:
+        return False
+    if kind == "h264":
+        t = h & 0x1F
+        return t in (1, 5, 6, 7, 8, 9, 10, 11, 12) and (t not in (5, 7, 8) or h & 0x60)
+    t = (h >> 1) & 0x3F
+    return (t <= 21 or 32 <= t <= 40) and (d[p + 4] & 1) == 0 and (d[p + 5] >> 3) == 0 and (d[p + 5] & 7) >= 1
+
+
+def _nal_cut_off(d, p, kind, end, biggest):
+    """A video unit whose header is fine but whose length runs past the end: the last, half-written frame."""
+    if p + 7 > end or d[p] != 0 or end - p > biggest:
+        return False
+    ln = be32(d, p)
+    if ln <= end - p - 4 or ln > biggest:
+        return False
+    fake = d[p:p + 7]
+    return _nal_ok(be32b(2) + fake[4:7] + bytes(1), 0, kind, 8) and _nal_starts_picture(d, p, kind, True)[1]
+
+
+def _nal_starts_picture(d, p, kind, prev_vcl):
+    h = d[p + 4]
+    if kind == "h264":
+        t = h & 0x1F
+        if t in (1, 5):
+            return bool(d[p + 5] & 0x80) and True, True        # first_mb_in_slice == 0
+        return (t in (6, 7, 8, 9) and prev_vcl), False
+    t = (h >> 1) & 0x3F
+    if t <= 31:
+        return bool(d[p + 6] & 0x80), True                   # first_slice_segment_in_pic_flag
+    return (t in (32, 33, 34, 35, 39) and prev_vcl), False
+
+
+def _is_key(d, p, kind):
+    h = d[p + 4]
+    if kind == "h264":
+        return (h & 0x1F) == 5
+    return 16 <= ((h >> 1) & 0x3F) <= 21
+
+
+def _aac_frame_end_ok(b):
+    """The last byte of an AAC frame ends with the END element (111) and zero padding
+    (or with the end of it, when it started in the byte before)."""
+    for pad in range(6):
+        if (b & ((1 << pad) - 1)) == 0 and ((b >> pad) & 7) == 7:
+            return True
+    return b in (0x80, 0xC0)
+
+
+def _split_aac(d, a, b, stereo, ref_sizes, starts=None, ends=None):
+    """Frame boundaries inside an AAC chunk [a, b). Returns a list of sizes, or None."""
+    if b - a < 2:
+        return None
+    mu = (sum(ref_sizes) / len(ref_sizes)) if ref_sizes else 300.0
+    lo = max(4, int(min(ref_sizes) * 0.25)) if ref_sizes else 4
+    hi = int(max(ref_sizes) * 2.5) + 16 if ref_sizes else 4096
+    first = (0x20, 0x21) if stereo else (0x00, 0x01)
+    loose = {k for k in range(a + 1, b) if d[k] in first and _aac_frame_end_ok(d[k - 1])}
+    if starts and len(starts) < 64:
+        strict = {k for k in range(a + 1, b - 1) if d[k:k + 2] in starts and (not ends or d[k - 1] in ends)}
+    else:
+        strict = set(loose)
+    extra = {k: (0.0 if k in strict else 0.35) for k in strict | loose}
+    extra[b] = 0.0
+    pts = [a] + sorted(strict | loose) + [b]
+    # cheapest path from a to b, each frame a plausible size
+    best = {a: (0.0, None)}
+    import bisect
+    for i, k in enumerate(pts):
+        if k not in best:
+            continue
+        cost = best[k][0]
+        j = bisect.bisect_left(pts, k + lo)
+        while j < len(pts) and pts[j] - k <= hi:
+            nk = pts[j]
+            c = cost + ((nk - k - mu) / max(mu, 1.0)) ** 2 + 0.05 + extra.get(nk, 0.0)
+            if nk not in best or c < best[nk][0]:
+                best[nk] = (c, k)
+            j += 1
+    if b not in best:
+        return None
+    sizes, k = [], b
+    while best[k][1] is not None:
+        sizes.append(k - best[k][1])
+        k = best[k][1]
+    return sizes[::-1]
+
+
+def _stbl(samples, key_flags, delta, stsd, video):
+    """Sample table for samples given as [(file offset, size)]."""
+    n = len(samples)
+    stts = mp4_box(b"stts", be32b(0) + be32b(1) + be32b(n) + be32b(delta))
+    stsc = mp4_box(b"stsc", be32b(0) + be32b(1) + be32b(1) + be32b(1) + be32b(1))
+    stsz = mp4_box(b"stsz", be32b(0) + be32b(0) + be32b(n) + b"".join(be32b(s) for _o, s in samples))
+    co64 = mp4_box(b"co64", be32b(0) + be32b(n) + b"".join(o.to_bytes(8, "big") for o, _s in samples))
+    parts = [mp4_box(b"stsd", stsd), stts]
+    if video and key_flags and not all(key_flags):
+        keys = [i + 1 for i, k in enumerate(key_flags) if k]
+        parts.append(mp4_box(b"stss", be32b(0) + be32b(len(keys)) + b"".join(be32b(i) for i in keys)))
+    parts += [stsc, stsz, co64]
+    return mp4_box(b"stbl", b"".join(parts))
+
+
+def _rebuild_trak(ref, stbl, duration_media, duration_movie):
+    """A copy of the reference track with a new sample table and durations."""
+    m = ref.moov
+
+    def build(s, e, path):
+        out = b""
+        for typ, cs, ce, _b in mp4_children(m, s, e):
+            if typ == b"stbl":
+                out += stbl
+            elif typ == b"edts":
+                continue
+            elif typ in MP4_CONTAINERS:
+                out += mp4_box(typ, build(cs, ce, path + [typ]))
+            elif typ == b"tkhd":
+                body = bytearray(m[cs:ce])
+                if body[0] == 1:
+                    body[28:36] = duration_movie.to_bytes(8, "big")
+                else:
+                    body[20:24] = be32b(min(duration_movie, 0xFFFFFFFF))
+                out += mp4_box(typ, bytes(body))
+            elif typ == b"mdhd":
+                body = bytearray(m[cs:ce])
+                if body[0] == 1:
+                    body[24:32] = duration_media.to_bytes(8, "big")
+                else:
+                    body[16:20] = be32b(min(duration_media, 0xFFFFFFFF))
+                out += mp4_box(typ, bytes(body))
+            else:
+                out += m[cs - 8:ce] if be32(m, cs - 8) == ce - cs + 8 else mp4_box(typ, m[cs:ce])
+        return out
+    return mp4_box(b"trak", build(ref.s, ref.e, [b"trak"]))
+
+
+class _Win:
+    """A read-only window onto part of a memory-mapped file that behaves like bytes."""
+
+    def __init__(self, mm, start, end):
+        self.mm, self.start, self.n = mm, start, end - start
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, k):
+        if isinstance(k, slice):
+            a = 0 if k.start is None else max(0, k.start)
+            b = self.n if k.stop is None else min(k.stop, self.n)
+            return self.mm[self.start + a:self.start + b] if b > a else b""
+        if k < 0:
+            k += self.n
+        if not 0 <= k < self.n:
+            raise IndexError(k)
+        return self.mm[self.start + k]
+
+    def find(self, sub, pos=0, end=None):
+        r = self.mm.find(sub, self.start + pos, self.start + (self.n if end is None else end))
+        return r - self.start if r >= 0 else -1
+
+
+def repair_video(broken, reference, out, log=print):
+    """Rebuild the index of a video whose index is missing, using a good video from the same camera."""
+    with open(long_path(reference), "rb") as f:
+        rsize = os.fstat(f.fileno()).st_size
+        boxes = _top_boxes(f, rsize)
+        mv = [b for b in boxes if b[0] == b"moov"]
+        ft = [b for b in boxes if b[0] == b"ftyp"]
+        if not mv:
+            raise ValueError("The reference video has no index either. Choose a video that plays.")
+        f.seek(mv[0][1])
+        moov = f.read(mv[0][2])
+        ftyp = b""
+        if ft:
+            f.seek(ft[0][1])
+            ftyp = f.read(ft[0][2])
+    mvhd = mp4_find(moov, [b"moov", b"mvhd"], 0)
+    movie_ts = be32(moov, mvhd[0] + (20 if moov[mvhd[0]] == 1 else 12))
+    tracks = [RefTrack(moov, s, e) for typ, s, e, _b in mp4_children(moov, 8) if typ == b"trak"]
+    vid = next((t for t in tracks if t.handler == b"vide" and t.video_kind), None)
+    aud = next((t for t in tracks if t.handler == b"soun"), None)
+    if aud is not None and aud.codec == b"mp4a":
+        with open(long_path(reference), "rb") as f:
+            aud.learn(f)
+        if len(aud.starts) >= 64:             # too varied to help
+            aud.starts, aud.ends = set(), set()
+    if vid is None:
+        raise ValueError("The reference video uses a format this repair doesn't support (H.264 and H.265 only).")
+    import mmap
+    bf = open(long_path(broken), "rb")
+    with bf as f:
+        size = os.fstat(f.fileno()).st_size
+        boxes = _top_boxes(f, size)
+        md = [b for b in boxes if b[0] == b"mdat"]
+        if md:
+            start, end = md[0][1] + md[0][3], min(md[0][1] + md[0][2], size)
+            if any(b[0] == b"moov" for b in boxes):
+                log("Note: this video still has an index. If it doesn't play, the index may be damaged; "
+                    "rebuilding it anyway.")
+        else:
+            f.seek(0)
+            head = f.read(1 << 20)
+            i = head.find(b"mdat")
+            if i < 4:
+                raise ValueError("No video data (mdat) found in this file.")
+            start, end = i + 4, size
+        if end - start < 64:
+            raise ValueError("The video data is empty.")
+        mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+        try:
+            return _repair_video_data(_Win(mm, start, end), vid, aud, moov, mvhd, movie_ts, ftyp, out, log)
+        finally:
+            mm.close()
+
+
+def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
+    kind = vid.video_kind
+    pcm = aud is not None and aud.codec in (b"sowt", b"twos", b"lpcm", b"ipcm", b"in24", b"in32", b"fl32", b"raw ")
+    aac = aud is not None and aud.codec == b"mp4a"
+    v_samples, v_keys, a_samples = [], [], []
+    n = len(d)
+    stereo = aud is not None and aud.channels >= 2
+    biggest = max(vid.sizes or [4 << 20]) * 3
+
+    def pcm_next_video(k):
+        """Position of the next video frame a whole number of PCM chunks after k, or None."""
+        step = aud.chunk_bytes or 0
+        if not step:
+            return None
+        for j in range(1, 257):
+            c = k + j * step
+            if c >= n:
+                return n if c - step < n else None
+            if _nal_ok(d, c, kind, n) and _nal_starts_picture(d, c, kind, True)[1]:
+                return c
+        return None
+
+    def audio_start(k):
+        if aud is None or k >= n:
+            return False
+        if aac:
+            return d[k:k + 2] in aud.starts or d[k] in ((0x20, 0x21) if stereo else (0x00, 0x01))
+        if pcm:
+            return pcm_next_video(k) is not None
+        return False
+
+    def follows_ok(nx):
+        return nx >= n - 4 or _nal_ok(d, nx, kind, n) or _nal_cut_off(d, nx, kind, n, biggest) or audio_start(nx)
+    p = 0
+    cur = None              # [offset, size] of the picture being collected
+    prev_vcl = False
+    gaps = 0
+    first_in_run = True
+    while p < n:
+        check_stop()
+        if _nal_ok(d, p, kind, n) and (first_in_run or follows_ok(p + 4 + be32(d, p))):
+            first_in_run = False
+            ln = be32(d, p)
+            new_pic, vcl = _nal_starts_picture(d, p, kind, prev_vcl)
+            if cur is None or (new_pic and (prev_vcl or not vcl)):
+                if cur is not None and cur[2]:
+                    v_samples.append((cur[0], cur[1]))
+                    v_keys.append(cur[3])
+                    cur = None
+                if cur is None:
+                    cur = [p, 0, False, False]
+            cur[1] = p + 4 + ln - cur[0]
+            cur[2] = cur[2] or vcl
+            cur[3] = cur[3] or (vcl and _is_key(d, p, kind))
+            prev_vcl = vcl
+            p += 4 + ln
+            continue
+        if _nal_cut_off(d, p, kind, n, biggest):
+            break
+        first_in_run = True
+        # not a video unit: audio (or garbage) until the next run of video units
+        if cur is not None and cur[2]:
+            v_samples.append((cur[0], cur[1]))
+            v_keys.append(cur[3])
+        cur = None
+        prev_vcl = False
+        q = p + 1
+        if pcm and aud.chunk_bytes:             # PCM sound comes in chunks of a fixed size
+            q = pcm_next_video(p) or n
+            if q > p + 1:
+                a_samples.append((p, (q - p) // max(1, aud.channels * aud.bits // 8) * max(1, aud.channels * aud.bits // 8)))
+                p = q
+                continue
+        while q < n:
+            q = d.find(b"\x00", q)
+            if q < 0:
+                q = n
+                break
+            if _nal_cut_off(d, q, kind, n, biggest):
+                break
+            if _nal_ok(d, q, kind, n):
+                ln = be32(d, q)
+                nx = q + 4 + ln
+                if nx >= n or _nal_ok(d, nx, kind, n) or nx + 4 > n:
+                    break
+                # a single-unit frame followed straight away by sound
+                if audio_start(nx) and _nal_starts_picture(d, q, kind, True)[0] and \
+                        _nal_starts_picture(d, q, kind, True)[1] and ln >= 16:
+                    break
+            q += 1
+        if aud is not None:
+            if pcm:
+                fs = max(1, aud.channels * aud.bits // 8)
+                k = (q - p) // fs * fs
+                if k:
+                    a_samples.append((p, k))
+            elif aac:
+                sizes = _split_aac(d, p, q, aud.channels >= 2, aud.sizes, aud.starts, aud.ends)
+                if sizes:
+                    o = p
+                    for s in sizes:
+                        a_samples.append((o, s))
+                        o += s
+                else:
+                    gaps += 1
+        else:
+            gaps += 1
+        p = q
+    if cur is not None and cur[2]:
+        v_samples.append((cur[0], cur[1]))
+        v_keys.append(cur[3])
+    if not v_samples:
+        raise ValueError("No video frames were found. Is the reference from the same camera and settings?")
+    # the end of an interrupted recording is often a half-written frame: drop it
+    if v_samples and v_samples[-1][0] + v_samples[-1][1] > n - 8:
+        v_samples.pop()
+        v_keys.pop()
+    # write: ftyp, mdat (copied), new moov
+    mdat_hdr = be32b(1) + b"mdat" + (len(d) + 16).to_bytes(8, "big")
+    base = len(ftyp) + len(mdat_hdr)
+    vs = [(base + o, s) for o, s in v_samples]
+    v_dur = len(vs) * vid.delta
+    traks = [_rebuild_trak(vid, _stbl(vs, v_keys, vid.delta, vid.stsd, True), v_dur,
+                           v_dur * movie_ts // max(vid.timescale, 1))]
+    movie_dur = v_dur * movie_ts // max(vid.timescale, 1)
+    audio_note = ""
+    if aud is not None and a_samples:
+        if pcm:
+            fs = max(1, aud.channels * aud.bits // 8)
+            # one entry per chunk is enough: PCM samples are all the same size
+            cnt = sum(s // fs for _o, s in a_samples)
+            stsz = mp4_box(b"stsz", be32b(0) + be32b(fs) + be32b(cnt))
+            stsc_entries = []
+            for i, (_o, s) in enumerate(a_samples):
+                if not stsc_entries or stsc_entries[-1][1] != s // fs:
+                    stsc_entries.append((i + 1, s // fs))
+            stsc = mp4_box(b"stsc", be32b(0) + be32b(len(stsc_entries)) +
+                           b"".join(be32b(c) + be32b(k) + be32b(1) for c, k in stsc_entries))
+            co64 = mp4_box(b"co64", be32b(0) + be32b(len(a_samples)) +
+                           b"".join((base + o).to_bytes(8, "big") for o, _s in a_samples))
+            stts = mp4_box(b"stts", be32b(0) + be32b(1) + be32b(cnt) + be32b(1))
+            stbl = mp4_box(b"stbl", mp4_box(b"stsd", aud.stsd) + stts + stsc + stsz + co64)
+            a_dur = cnt
+        else:
+            asm = [(base + o, s) for o, s in a_samples]
+            stbl = _stbl(asm, None, aud.delta, aud.stsd, False)
+            a_dur = len(asm) * aud.delta
+        traks.append(_rebuild_trak(aud, stbl, a_dur, a_dur * movie_ts // max(aud.timescale, 1)))
+        movie_dur = max(movie_dur, a_dur * movie_ts // max(aud.timescale, 1))
+    elif aud is not None:
+        audio_note = " The sound couldn't be rebuilt, so the video is silent."
+    mh = bytearray(moov[mvhd[0]:mvhd[1]])
+    if mh[0] == 1:
+        mh[24:32] = movie_dur.to_bytes(8, "big")
+    else:
+        mh[16:20] = be32b(min(movie_dur, 0xFFFFFFFF))
+    new_moov = mp4_box(b"moov", mp4_box(b"mvhd", bytes(mh)) + b"".join(traks))
+    with open(long_path(out), "wb") as o:
+        o.write(ftyp)
+        o.write(mdat_hdr)
+        pos = 0
+        while pos < len(d):
+            check_stop()
+            k = min(8 << 20, len(d) - pos)
+            o.write(d[pos:pos + k])
+            pos += k
+        o.write(new_moov)
+    secs = v_dur / max(vid.timescale, 1)
+    msg = "Rebuilt %d video frames (%d:%02d)%s." % (len(vs), secs // 60, secs % 60,
+                                                   (" and %d sound frames" % len(a_samples)) if a_samples else "")
+    if vid.has_ctts:
+        msg += " This camera stores frames out of order, so motion may look jerky in places."
+    if gaps and aud is not None and aac:
+        msg += " %d stretches of sound couldn't be split and were left out." % gaps
+    log(msg + audio_note)
+    return len(vs), len(a_samples)
+
+
+def cmd_repair_video(a):
+    try:
+        repair_video(a.broken, a.reference, a.out)
+    except (ValueError, OSError) as e:
+        print("Can't repair this video: %s" % e)
+        sys.exit(3)
+    print("Saved: %s" % a.out)
 
 
 # --------------------------------------------------------------------------
@@ -5430,7 +6121,7 @@ TYPE_GROUPS = {"jpg": ["jpg"], "png": ["png"], "gif": ["gif"], "bmp": ["bmp"],
 # --------------------------------------------------------------------------
 
 CATEGORY = {}
-for _c, _exts in (("Photos", "jpg png gif bmp heic avif webp tif cr3"), ("Videos", "mp4 mov avi 3gp m4v"),
+for _c, _exts in (("Photos", "jpg png gif bmp heic avif webp tif cr3 cr2 nef arw dng orf rw2 pef srw raf"), ("Videos", "mp4 mov avi 3gp m4v"),
                   ("Music", "mp3 m4a wav"), ("Documents", "pdf docx xlsx pptx doc xls ppt odt ods epub msg")):
     for _e in _exts.split():
         CATEGORY[_e] = _c
@@ -5474,15 +6165,29 @@ def _parse_tiff(t):
 def _exif_meta(data):
     t = None
     i = data.find(b"Exif\x00\x00")
-    if i >= 0:
+    if data[:2] in (b"II", b"MM"):               # TIFF and camera RAW: the file itself is the TIFF
+        t = data[:4 * MiB]
+        if data[:4] == b"IIU\x00" or data[:4] in (b"IIRO", b"IIRS", b"MMOR"):
+            t = data[:2] + (b"*\x00" if data[:1] == b"I" else b"\x00*") + data[4:4 * MiB]
+    elif i >= 0:
         t = data[i + 6:i + 6 + 131072]
+    elif b"CMT1" in data[:262144]:                # Canon CR3: TIFF blocks in CMT1 (camera) and CMT2 (EXIF) boxes
+        tags = {}
+        for box in (b"CMT1", b"CMT2"):
+            j = data.find(box)
+            if j > 4:
+                tags.update(_parse_tiff(data[j + 4:j - 4 + be32(data, j - 4)]))
+        return _meta_from_tags(tags)
     else:
         i = data.find(b"eXIf")                 # PNG
         if i >= 0:
             t = data[i + 4:i + 4 + 131072]
     if not t:
         return {}
-    tags = _parse_tiff(t)
+    return _meta_from_tags(_parse_tiff(t))
+
+
+def _meta_from_tags(tags):
     meta = {}
     for tag in (0x9003, 0x9004, 0x0132):
         m = re.match(r"(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)", tags.get(tag, ""))
@@ -5617,7 +6322,8 @@ def _id3_meta(data):
 
 def file_metadata(src, st, size, ext):
     try:
-        if ext in ("jpg", "heic", "avif", "png", "tif", "webp", "cr3"):
+        if ext in ("jpg", "heic", "avif", "png", "tif", "webp", "cr3", "cr2", "nef", "arw", "dng", "orf", "rw2",
+                   "pef", "srw", "raf"):
             return _exif_meta(src.read(st, min(size, 4 * MiB)))
         if ext in ("mp4", "mov", "3gp", "m4v", "m4a"):
             d = _mvhd_date(src, st, size)
@@ -5736,11 +6442,14 @@ def cmd_carve(a):
                     res = None
                 if not res:
                     continue
-                size, ext = res
+                size, ext = res[:2]
+                note = res[2] if len(res) > 2 else ""
                 if size < 64 or size > mx or st + size > src.size:
                     continue
                 if a.plain_names:
                     folders, name, why = [ext], "%s_%012X.%s" % (ext, st, ext), ""
+                elif note:
+                    folders, name, why = ["Videos", "Need repair"], "%s_%012X.%s" % (ext, st, ext), ""
                 else:
                     folders, name, why = smart_path(ext, file_metadata(src, st, size, ext), st)
                 d = os.path.join(a.outdir, *folders)
@@ -5760,11 +6469,13 @@ def cmd_carve(a):
                         f.write(src.read(st + done, k))
                         done += k
                 cond = "has unreadable sectors" if src.damaged(st, size) else "good"
+                if note:
+                    cond = note if cond == "good" else cond + "; " + note
                 w.writerow([os.path.join(*(folders + [name])), ext, st, size, cond, why or "no details inside"])
                 counts[ext] = counts.get(ext, 0) + 1
                 count_found(name)
-                if kind != "riff" or ext != "avi":
-                    next_free = st + -(-size // align) * align
+                if (kind != "riff" or ext != "avi") and not note:     # a video without an index has no
+                    next_free = st + -(-size // align) * align            # reliable length: keep looking inside
             pos += blk
             prog.show(min(pos, end) - start, "%d files" % sum(counts.values()))
     except KeyboardInterrupt:
@@ -6964,6 +7675,22 @@ TA = {
     "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
     "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
     "Health unknown": "நிலை தெரியவில்லை",
+    "Repair a video\u2026": "வீடியோவைச் சரிசெய்\u2026",
+    "A video won't play?": "வீடியோ இயங்கவில்லையா?",
+    "Choose the video that won't play": "இயங்காத வீடியோவைத் தேர்வுசெய்யவும்",
+    "Choose a video that plays": "இயங்கும் ஒரு வீடியோவைத் தேர்வுசெய்யவும்",
+    "Save the repaired video as": "சரிசெய்த வீடியோவை இப்படிச் சேமி",
+    "Now choose a video that does play, made by the same phone or camera with the same settings (for example "
+    "another video from the same day). Meetchi copies its layout to rebuild the broken one.":
+        "இப்போது அதே ஃபோன் அல்லது கேமராவில், அதே அமைப்புகளுடன் எடுத்த, இயங்கும் ஒரு வீடியோவைத் தேர்வுசெய்யவும் "
+        "(உதாரணமாக அதே நாளில் எடுத்த மற்றொரு வீடியோ). உடைந்ததை மீண்டும் உருவாக்க Meetchi அதன் அமைப்பை நகலெடுக்கிறது.",
+    "Choose a new name, so the original videos are kept.": "மூல வீடியோக்கள் அப்படியே இருக்க, புதிய பெயரைத் தேர்வுசெய்யவும்.",
+    "This video couldn't be repaired:": "இந்த வீடியோவைச் சரிசெய்ய முடியவில்லை:",
+    "Some videos found by the deep scan have lost their index and won't play. They are in Carved/Videos/Need repair. "
+    "Use 'Repair a video' with a video from the same phone or camera that does play.":
+        "ஆழ்ந்த தேடலில் கிடைத்த சில வீடியோக்கள் தங்கள் குறியீட்டை இழந்துவிட்டதால் இயங்காது. அவை Carved/Videos/Need repair "
+        "இல் உள்ளன. அதே ஃபோன் அல்லது கேமராவின் இயங்கும் வீடியோவுடன் 'வீடியோவைச் சரிசெய்' ஐப் பயன்படுத்தவும்.",
+    "Saved as %s": "{0} ஆகச் சேமிக்கப்பட்டது",
     "Recovering a NAS or RAID set? Connect all its drives and select them together (hold Ctrl, or Cmd on a "
     "Mac). One missing drive is fine for RAID 1, 5, 6 and 10.":
         "NAS அல்லது RAID தொகுப்பை மீட்கிறீர்களா? அதன் எல்லா டிரைவ்களையும் இணைத்து, அவற்றை ஒன்றாகத் தேர்வுசெய்யவும் "
@@ -7493,6 +8220,10 @@ class App:
         ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
             "Recovering a NAS or RAID set? Connect all its drives and select them together (hold Ctrl, or Cmd on a "
             "Mac). One missing drive is fine for RAID 1, 5, 6 and 10.")).pack(anchor="w", pady=(self.px(2), 0))
+        vrow = ttk.Frame(b)
+        vrow.pack(anchor="w", pady=(self.px(6), 0))
+        ttk.Label(vrow, text="A video won't play?", style="Muted.TLabel").pack(side="left")
+        ttk.Button(vrow, text="Repair a video\u2026", command=self.repair_video_ui).pack(side="left", padx=self.px(8))
         if self.source:
             self.src_info.configure(text="Selected: %s" % self.source_desc)
 
@@ -8405,6 +9136,61 @@ class App:
                    command=lambda: open_in_file_manager(dest)).pack(side="left")
         ttk.Button(btns, text="Recover from another drive", command=self.restart).pack(side="left",
                                                                                       padx=self.px(8))
+        ttk.Button(btns, text="Repair a video\u2026", command=self.repair_video_ui).pack(side="left")
+        need = os.path.join(dest, "Carved", "Videos", "Need repair")
+        if os.path.isdir(need):
+            ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
+                "Some videos found by the deep scan have lost their index and won't play. They are in "
+                "Carved/Videos/Need repair. Use 'Repair a video' with a video from the same phone or camera that "
+                "does play.")).pack(anchor="w", pady=(self.px(10), 0))
+
+    def repair_video_ui(self):
+        import threading
+        vids = [("Videos", "*.mp4 *.MP4 *.mov *.MOV *.m4v *.3gp"), ("All files", "*")]
+        broken = self.fd.askopenfilename(title=tr("Choose the video that won't play"), filetypes=vids,
+                                         parent=self.root)
+        if not broken:
+            return
+        self.mb.showinfo("Meetchi", "Now choose a video that does play, made by the same phone or camera with the "
+                         "same settings (for example another video from the same day). Meetchi copies its "
+                         "layout to rebuild the broken one.", parent=self.root)
+        ref = self.fd.askopenfilename(title=tr("Choose a video that plays"), filetypes=vids, parent=self.root,
+                                      initialdir=os.path.dirname(broken))
+        if not ref:
+            return
+        stem, ext = os.path.splitext(os.path.basename(broken))
+        out = self.fd.asksaveasfilename(title=tr("Save the repaired video as"), parent=self.root,
+                                        initialdir=os.path.dirname(broken), initialfile=stem + " (repaired)" + (ext or ".mp4"),
+                                        defaultextension=ext or ".mp4")
+        if not out:
+            return
+        if os.path.abspath(out) in (os.path.abspath(broken), os.path.abspath(ref)):
+            self.mb.showerror("Meetchi", "Choose a new name, so the original videos are kept.", parent=self.root)
+            return
+        result = {}
+
+        def work():
+            lines = []
+            try:
+                repair_video(broken, ref, out, log=lines.append)
+                result["ok"] = " ".join(lines)
+            except Exception as e:
+                result["err"] = str(e)
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self.root.configure(cursor="watch")
+
+        def wait():
+            if t.is_alive():
+                self.root.after(300, wait)
+                return
+            self.root.configure(cursor="")
+            if "err" in result:
+                self.mb.showerror("Meetchi", tr("This video couldn't be repaired:") + "\n\n" + tr(result["err"]),
+                                  parent=self.root)
+            else:
+                self.mb.showinfo("Meetchi", tr(result["ok"]) + "\n\n" + tr("Saved as %s" % out), parent=self.root)
+        self.root.after(300, wait)
 
     def show_damaged(self, damaged):
         w = self.tk.Toplevel(self.root, bg=self.pal["bg"])
@@ -8565,6 +9351,13 @@ def main():
     p = sp.add_parser("lang-template", help="write a translation template for adding a new language")
     p.add_argument("out", help="JSON file to write, e.g. es.json")
     p.set_defaults(fn=cmd_lang_template)
+    p = sp.add_parser("repair-video", help="rebuild a video that won't play because its index is missing "
+                                           "(a recording cut off, or a carved video), using a good video from "
+                                           "the same camera")
+    p.add_argument("broken")
+    p.add_argument("reference", help="a video that plays, made by the same camera or phone with the same settings")
+    p.add_argument("out")
+    p.set_defaults(fn=cmd_repair_video)
 
     p = sp.add_parser("gui", help="open the graphical interface")
     p.set_defaults(fn=lambda a: run_gui())

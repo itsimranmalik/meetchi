@@ -20,8 +20,9 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 | NAS drives (Synology, UGREEN, QNAP and others) | Select all of the NAS's drives together. Meetchi rebuilds the RAID set (RAID 0, 1, 5, 6, 10 or linear, with one disk missing where the RAID level allows) and any LVM volume (including Synology SHR), then recovers from the Btrfs, ext4 or XFS inside. On Btrfs this includes shared folders, snapshots, compressed files and deleted files. |
 | Linux drives (ext2/3/4, Btrfs, XFS) | All existing files with names and folders, plus deleted files on Btrfs |
 | iPhone and iPad backups (made by iTunes or Finder) | Photos, videos, WhatsApp media, message attachments, voice memos and app documents, with their real names and dates. A backup stores them under coded names, so Meetchi rebuilds them from its `Manifest.db`. |
-| Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
+| Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, RAF), MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
 | Deleted partitions, wiped partition tables, reformatted drives | The lost partition search reads the whole drive for any file system Meetchi knows. It rebuilds it from whatever copy of its header survives, so a drive quick-formatted from one file system to another often still gives back its old files with names. |
+| Videos that won't play | "Repair a video" rebuilds the missing index of an MP4 or MOV, for example a recording cut off by a flat battery, using a video that plays from the same phone or camera. H.264 and H.265, with AAC or PCM sound. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
 
 ## iPhone and iPad backups
@@ -167,6 +168,7 @@ python meetchi.py gui                       open the window
 python meetchi.py health  DEVICE            drive health in plain words
 python meetchi.py recover DISK1 OUTDIR --also DISK2 --also DISK3    a NAS or RAID set
 python meetchi.py recover DISK OUTDIR --search-lost   also look for deleted partitions and reformatted file systems
+python meetchi.py repair-video BROKEN.mp4 GOOD.mp4 FIXED.mp4   rebuild a video that won't play
 python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 
@@ -209,7 +211,8 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * The window in English and Tamil, light and dark, plus screenshots taken on GitHub's Windows and macOS machines (`tests/ci_screens.py`, Window screenshots workflow). Under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
 * Imaging with injected bad sectors and a resumed run
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`
-* Carving, and naming carved files from their dates, cameras, titles and tags
+* Carving, and naming carved files from their dates, cameras, titles and tags, including real camera RAW samples
+* Video repair (`tests/video_repair_test.sh`, needs ffmpeg with libx264 and libx265)
 
 They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs, exfat-fuse, ffmpeg, Pillow, python-docx, openpyxl, reportlab and py7zr. They are scripts rather than a pytest suite, and they write their files under `/tmp`.
 
@@ -224,4 +227,5 @@ They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs
 * SSDs with TRIM: deleted files are usually gone for good (see above).
 * Deleted files on ext4 cannot be rebuilt with names, because ext4 erases where the file was stored.
 * Carved videos that were stored in pieces on the disk may be incomplete.
+* Video repair: other video formats (ProRes, AV1, MJPEG) and sound formats (Opus, AC-3) aren't rebuilt yet. Videos that store frames out of order play, but some players may stutter. Panasonic RW2 and Minolta MRW photos aren't found by the deep scan, because their files don't record their own length.
 * Not yet tested on real hardware. The image test fakes bad sectors in software. The Windows drive reading code, the macOS and Linux password prompts and the `.bat` launcher have not been run outside the GitHub build machines. The window has only been tested on Linux.

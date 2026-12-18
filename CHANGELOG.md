@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.11
+
+* **Video repair:** fixes MP4 and MOV videos that won't play because their index is missing. This happens when a recording is cut off by a flat battery or a full card, or when the deep scan finds a video whose index was elsewhere on the drive.
+  * Click "Repair a video…" and choose the broken video, then a video that plays from the same phone or camera. Meetchi copies the good video's layout and rebuilds the index from the frames it finds. The original is left untouched.
+  * Works with H.264 and H.265 video, AAC sound (stereo or mono, learned from the reference video) and PCM sound. Large files are read in place rather than loaded into memory.
+  * From a terminal: `meetchi repair-video BROKEN REFERENCE OUT`.
+* **The deep scan keeps videos without an index**, in `Carved/Videos/Need repair`, instead of skipping them. It also keeps searching inside them, so it doesn't jump over the files after them.
+* **Camera RAW photos in the deep scan:** Canon CR2, Nikon NEF, Sony ARW, Adobe DNG, Olympus ORF, Pentax PEF, Samsung SRW, Fujifilm RAF and plain TIFF. Each file's length comes from its own layout. Like CR3 photos (whose dates are also new here), they're named by date taken and camera.
+* **Tests:**
+  * `tests/video_repair_test.sh` cuts H.264, H.265, B-frame, mono and PCM videos off mid-recording and repairs them. Every rebuilt frame was where the original had it.
+  * Real sample photos from Canon, Nikon, Fujifilm and Adobe DNG were found and named correctly.
+
 ## 1.10
 
 * **Lost partition search:** reads the whole drive looking for any file system that no partition table points to any more. It finds partitions that were deleted, a partition table that was wiped, and the old file system of a drive that was quick-formatted. It knows every type Meetchi reads: NTFS, FAT, exFAT, ext2/3/4, APFS, HFS+, Btrfs, XFS, and RAID and LVM members.
