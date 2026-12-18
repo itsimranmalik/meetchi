@@ -4226,7 +4226,7 @@ TA = {
     "incomplete (cluster chain broken)": "முழுமையில்லை", "size differs from database": "அளவு வேறுபடுகிறது",
     "Tamil letters may not display correctly on Linux (a limit of the Tk toolkit). Windows and Mac show them "
     "properly.": "Linux-இல் தமிழ் எழுத்துகள் சரியாகத் தெரியாமல் போகலாம் (Tk கருவியின் வரம்பு). Windows, Mac-இல் "
-                 "சரியாகத் தெரியும்.", "Dark mode": "இருண்ட பயன்முறை", "Light mode": "வெளிச்ச பயன்முறை",
+                 "சரியாகத் தெரியும்.", "Appearance": "தோற்றம்", "Automatic": "தானியங்கி", "Light": "வெளிச்சம்", "Dark": "இருண்ட",
     "Recover files from hard drives, SSDs, USB sticks, memory cards and iPhone backups":
         "ஹார்ட் டிரைவ், SSD, USB ஸ்டிக், மெமரி கார்டு, iPhone காப்புப்பிரதிகளிலிருந்து கோப்புகளை மீட்டெடுங்கள்",
     "‹  Back": "‹  பின்செல்", "Next  ›": "அடுத்து  ›",
@@ -4786,8 +4786,15 @@ class App:
                           width=10)
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", self.on_language)
-        ttk.Label(tools, text="Language").pack(side="right", padx=(self.px(12), self.px(4)))
-        ttk.Button(tools, text="Light mode" if self.dark else "Dark mode", command=self.toggle_theme).pack(side="right")
+        ttk.Label(tools, text="Language").pack(side="right", padx=(self.px(14), self.px(4)))
+        themes = [("auto", tr("Automatic")), ("light", tr("Light")), ("dark", tr("Dark"))]
+        self.theme_names = {n: k for k, n in themes}
+        self.theme_var = self.tk.StringVar(value=dict(themes)[self.settings.get("theme", "auto")])
+        tcb = ttk.Combobox(tools, textvariable=self.theme_var, values=[n for _, n in themes], state="readonly",
+                           width=11)
+        tcb.pack(side="right")
+        tcb.bind("<<ComboboxSelected>>", self.on_theme)
+        ttk.Label(tools, text="Appearance").pack(side="right", padx=(0, self.px(4)))
         self.stepbar = ttk.Frame(outer)
         self.stepbar.pack(fill="x", pady=(self.px(12), self.px(6)))
         ttk.Separator(outer).pack(fill="x")
@@ -4798,10 +4805,11 @@ class App:
         self.nav.pack(fill="x", pady=(self.px(8), 0))
         self.show(self.step)
 
-    def toggle_theme(self):
-        self.dark = not self.dark
-        self.settings["theme"] = "dark" if self.dark else "light"
+    def on_theme(self, _e=None):
+        choice = self.theme_names.get(self.theme_var.get(), "auto")
+        self.settings["theme"] = choice
         save_settings(self.settings)
+        self.dark = {"dark": True, "light": False}.get(choice, os_prefers_dark())
         self.build_shell()
 
     def on_language(self, _e=None):
