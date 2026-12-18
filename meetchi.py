@@ -6744,8 +6744,18 @@ TA = {
     "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
     "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
     "Health unknown": "நிலை தெரியவில்லை",
-    "Mac drives (APFS): read every block for more deleted files (slow)":
-        "Mac டிரைவ்கள் (APFS): மேலும் நீக்கப்பட்ட கோப்புகளுக்கு ஒவ்வொரு பகுதியையும் படி (மெதுவானது)", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
+    "Recovering a NAS or RAID set? Connect all its drives and select them together (hold Ctrl, or Cmd on a "
+    "Mac). One missing drive is fine for RAID 1, 5, 6 and 10.":
+        "NAS அல்லது RAID தொகுப்பை மீட்கிறீர்களா? அதன் எல்லா டிரைவ்களையும் இணைத்து, அவற்றை ஒன்றாகத் தேர்வுசெய்யவும் "
+        "(Ctrl அல்லது Mac இல் Cmd ஐ அழுத்திப் பிடிக்கவும்). RAID 1, 5, 6, 10 இல் ஒரு டிரைவ் இல்லாவிட்டாலும் பரவாயில்லை.",
+    "%d drives together (a NAS or RAID set)": "{0} டிரைவ்கள் ஒன்றாக (NAS அல்லது RAID தொகுப்பு)",
+    "%d disk images together (a NAS or RAID set)": "{0} டிஸ்க் இமேஜ்கள் ஒன்றாக (NAS அல்லது RAID தொகுப்பு)",
+    "Choose a disk image file (several for a NAS or RAID set)":
+        "டிஸ்க் இமேஜ் கோப்பைத் தேர்வுசெய்யவும் (NAS அல்லது RAID தொகுப்புக்குப் பல)",
+    "With several drives, Meetchi reads them directly. Copying them first isn't available for drive sets yet.":
+        "பல டிரைவ்கள் இருக்கும்போது Meetchi அவற்றை நேரடியாகப் படிக்கிறது. டிரைவ் தொகுப்புகளை முதலில் நகலெடுப்பது இன்னும் கிடைக்கவில்லை.",
+    "Mac and NAS drives (APFS, Btrfs): read every block for more deleted files (slow)":
+        "Mac, NAS டிரைவ்கள் (APFS, Btrfs): மேலும் நீக்கப்பட்ட கோப்புகளுக்கு ஒவ்வொரு பகுதியையும் படி (மெதுவானது)", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
     "Copy the drive first. Meetchi has chosen 'It's slow, freezes, makes noises or shows read errors' for you on "
     "the next page.":
         "முதலில் டிரைவை நகலெடுக்கவும். அடுத்த பக்கத்தில் 'மெதுவாக இயங்குகிறது…' என்ற விருப்பத்தை Meetchi "
@@ -6983,6 +6993,7 @@ class App:
         self.queue = []
         self.awake = Awake()
         self.source, self.source_size, self.source_kind, self.source_desc = None, 0, "disk", ""
+        self.also = []
         self.dest = tk.StringVar()
         self.image_path = tk.StringVar()
         self.behaviour = tk.StringVar(value="ok")
@@ -7224,7 +7235,7 @@ class App:
         tf = ttk.Frame(b)
         tf.pack(fill="both", expand=True)
         cols = ("drive", "volumes", "size", "used", "kind", "health")
-        self.dtree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse", height=7)
+        self.dtree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="extended", height=7)
         for c, t, w, st in (("drive", "Drive", 250, True), ("volumes", "Contains", 280, True),
                             ("size", "Size", 80, False), ("used", "Used", 80, False),
                             ("kind", "Type", 110, False), ("health", "Health", 90, False)):
@@ -7256,6 +7267,9 @@ class App:
         self.nav_buttons(next_text="Next  \u203a", next_cmd=lambda: self.show("options"),
                          next_state="normal" if self.source else "disabled")
         self.refresh_drives()
+        ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
+            "Recovering a NAS or RAID set? Connect all its drives and select them together (hold Ctrl, or Cmd on a "
+            "Mac). One missing drive is fine for RAID 1, 5, 6 and 10.")).pack(anchor="w", pady=(self.px(2), 0))
         if self.source:
             self.src_info.configure(text="Selected: %s" % self.source_desc)
 
@@ -7279,11 +7293,12 @@ class App:
             self.dtree.insert("", "end", iid=str(i), values=(
                 name, vols, human(d["size"]) if d["size"] else "", human(d["used"]) if d["used"] else "",
                 d["kind"], dot + health), tags=tags)
-            if self.source == d["path"]:
-                self.dtree.selection_set(str(i))
+            if self.source == d["path"] or d["path"] in self.also:
+                self.dtree.selection_add(str(i))
 
-    def set_source(self, path, kind, desc, size=0):
+    def set_source(self, path, kind, desc, size=0, also=()):
         self.source, self.source_kind, self.source_desc, self.source_size = path, kind, desc, size
+        self.also = list(also)
         self.src_info.configure(text="Selected: %s" % desc)
         self.next_btn.configure(state="normal")
         if getattr(self, "health_btn", None) is not None:
@@ -7295,6 +7310,14 @@ class App:
             return
         d = self.drives[int(sel[0])]
         desc = "%s (%s)" % (d["name"], human(d["size"])) if d["size"] else d["name"]
+        if len(sel) > 1:
+            others = [self.drives[int(x)] for x in sel[1:]]
+            desc = tr("%d drives together (a NAS or RAID set)" % len(sel)) + ": " + ", ".join(
+                [d["name"]] + [o["name"] for o in others])
+            self.set_source(d["path"], "disk", desc, sum(x["size"] or 0 for x in [d] + others),
+                            [o["path"] for o in others])
+            self.src_info.configure(text="Selected: %s" % desc)
+            return
         self.set_source(d["path"], "disk", desc, d["size"])
         notes = []
         if d["system"]:
@@ -7385,10 +7408,15 @@ class App:
         self.set_source(p, "ios", "iPhone/iPad backup in %s" % p)
 
     def pick_image_source(self):
-        p = self.fd.askopenfilename(title="Choose a disk image file")
-        if p:
+        ps = self.fd.askopenfilenames(title="Choose a disk image file (several for a NAS or RAID set)")
+        ps = list(ps or [])
+        if ps:
             self.dtree.selection_remove(*self.dtree.selection())
-            self.set_source(p, "image", "Disk image %s" % p, os.path.getsize(p))
+            if len(ps) == 1:
+                self.set_source(ps[0], "image", "Disk image %s" % ps[0], os.path.getsize(ps[0]))
+            else:
+                self.set_source(ps[0], "image", tr("%d disk images together (a NAS or RAID set)" % len(ps)),
+                                sum(os.path.getsize(x) for x in ps), ps[1:])
 
     def pick_letter(self):
         from tkinter import simpledialog
@@ -7454,7 +7482,7 @@ class App:
         if self.source_kind != "ios":
             ttk.Checkbutton(self.adv, text="Also run a deep scan for files whose names are lost (slow; finds "
                             "photos, videos and documents by their content)", variable=self.deep).pack(anchor="w")
-            ttk.Checkbutton(self.adv, text="Mac drives (APFS): read every block for more deleted files (slow)",
+            ttk.Checkbutton(self.adv, text="Mac and NAS drives (APFS, Btrfs): read every block for more deleted files (slow)",
                             variable=self.thorough).pack(anchor="w")
         self.toggle_adv(initial=True)
         self.check_dest()
@@ -7498,7 +7526,7 @@ class App:
         if not dest:
             self.dest_info.configure(text="", style="TLabel")
             return True
-        if self.source_kind == "disk" and same_disk(self.source, dest):
+        if self.source_kind == "disk" and any(same_disk(x, dest) for x in [self.source] + self.also):
             self.dest_info.configure(text="This folder is on the drive you are recovering. Saving there would "
                                      "overwrite the files you want back. Choose a folder on another drive.",
                                      style="Warn.TLabel")
@@ -7522,8 +7550,16 @@ class App:
         args = ["--ext", ",".join(groups)] if groups else []
         if self.deleted_only.get() and self.source_kind != "ios":
             args.append("--deleted-only")
-        if self.thorough.get() and self.source_kind != "ios":
-            args.append("--thorough")
+        return args + self.layer_args()
+
+    def layer_args(self):
+        """Arguments every recover run of this job needs, so volume numbers stay the same."""
+        args = []
+        if self.source_kind != "ios":
+            for x in self.also:
+                args += ["--also", x]
+            if self.thorough.get():
+                args.append("--thorough")
         return args
 
     # ---------------------------------------------------------------- running
@@ -7549,7 +7585,10 @@ class App:
             steps.append(("Reading the iPhone backup", ["ios-backup", src, dest] + self.filters() +
                           (["--list-only"] if list_only else ["--resume"]), False))
         else:
-            if self.source_kind == "disk" and self.behaviour.get() == "failing":
+            if self.source_kind == "disk" and self.behaviour.get() == "failing" and self.also:
+                self.mb.showinfo("Meetchi", "With several drives, Meetchi reads them directly. Copying them "
+                                 "first isn't available for drive sets yet.", parent=self.root)
+            if self.source_kind == "disk" and self.behaviour.get() == "failing" and not self.also:
                 img = self.image_path.get().strip()
                 if not img:
                     self.mb.showwarning("Meetchi", "Choose where to save the drive copy.", parent=self.root)
@@ -7567,8 +7606,8 @@ class App:
                 work = img
             steps.append(("Looking for files" if list_only else "Recovering files",
                           ["recover", work, dest] + self.filters() + (["--list-only"] if list_only else ["--resume"]),
-                          is_device(work)))
-            if self.deep.get() and not list_only:
+                          is_device(work) or any(is_device(x) for x in self.also)))
+            if self.deep.get() and not list_only and not self.also:
                 steps.append(("Deep scan", ["carve", work, os.path.join(dest, "Carved"), "--unallocated-only"],
                               is_device(work)))
         self.work = work
@@ -7730,7 +7769,7 @@ class App:
 
     def save_session(self, stage="run"):
         import json
-        data = {"source": self.source, "kind": self.source_kind, "desc": self.source_desc,
+        data = {"source": self.source, "kind": self.source_kind, "desc": self.source_desc, "also": self.also,
                 "size": self.source_size, "dest": self.dest.get().strip(), "work": self.work,
                 "queue": ([list(self.current)] if stage == "run" and getattr(self, "current", None) and
                           self.job is not None else []) + [list(q) for q in self.queue],
@@ -7767,6 +7806,7 @@ class App:
             return
         self.source, self.source_kind = data["source"], data.get("kind", "disk")
         self.source_desc, self.source_size = data.get("desc", ""), data.get("size", 0)
+        self.also = data.get("also", [])
         self.dest.set(data["dest"])
         self.work = data.get("work") or self.source
         if data.get("stage") == "results":
@@ -8020,7 +8060,8 @@ class App:
         out = os.path.join(tmp, "out")
         cmd = "ios-backup" if self.source_kind == "ios" else "recover"
         self.pv_btn.configure(state="disabled", text="Loading\u2026")
-        self.pv_job = Job([cmd, self.work, out, "--select", sel], is_device(self.work),
+        self.pv_job = Job([cmd, self.work, out, "--select", sel] + (self.layer_args() if cmd == "recover" else []),
+                          is_device(self.work) or any(is_device(x) for x in self.also),
                           lambda code: self.root.after(0, self.preview_done, code, out, i))
 
     def preview_done(self, code, out, item):
@@ -8082,7 +8123,9 @@ class App:
             f.write("\n".join(sorted(self.checked)) + "\n")
         cmd = "ios-backup" if self.source_kind == "ios" else "recover"
         self.queue = [("Recovering %d files" % len(self.checked),
-                       [cmd, self.work, dest, "--select", sel_file, "--resume"], is_device(self.work))]
+                       [cmd, self.work, dest, "--select", sel_file, "--resume"] +
+                       (self.layer_args() if cmd == "recover" else []),
+                       is_device(self.work) or any(is_device(x) for x in self.also))]
         self.save_session()
         self.show("run")
         self.next_step()

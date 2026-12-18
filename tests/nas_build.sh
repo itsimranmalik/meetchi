@@ -14,7 +14,7 @@ test_it() {   # name manifest [disks...]
 }
 
 # 1. Synology style SHR: 3 disks, system RAID1 (0.90), data RAID5 (1.2) + LVM + Btrfs with shared folders
-for i in 1 2 3; do truncate -s 260M $W/shr$i.img; sgdisk -q -n1:2048:+40M -t1:fd00 -n2:0:+20M -t2:fd00 -n3:0:0 -t3:fd00 $W/shr$i.img; d[$i]=$(losetup -fP --show $W/shr$i.img); done
+for i in 1 2 3; do truncate -s 260M $W/shr$i.img; sgdisk -n1:2048:+40M -t1:fd00 -n2:0:+20M -t2:fd00 -n3:0:0 -t3:fd00 $W/shr$i.img; d[$i]=$(losetup -fP --show $W/shr$i.img); done
 udevadm settle; sleep 1; ls -la /dev/loop*p*
 mdadm --create /dev/md10 --run --metadata=0.90 --level=1 --raid-devices=3 ${d[1]}p1 ${d[2]}p1 ${d[3]}p1
 mkfs.ext4 -q /dev/md10
