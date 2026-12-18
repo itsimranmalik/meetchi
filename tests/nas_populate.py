@@ -1,6 +1,6 @@
 """Fill a mounted NAS test volume and write a manifest.
 usage: nas_populate.py MOUNT MANIFEST MODE      MODE: plain | many | shr | btrfs | zfs"""
-import hashlib, json, os, random, subprocess, sys, time
+import hashlib, json, os, random, shutil, subprocess, sys, time
 
 root, manifest, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 rnd = random.Random(11)
@@ -37,7 +37,7 @@ def sh(*cmd):
 
 def sync():
     sh("sync")
-    if mode == "zfs":
+    if shutil.which("zpool"):                # ZFS: finish the transaction now, not up to 5 seconds later
         sh("zpool", "sync")
 
 

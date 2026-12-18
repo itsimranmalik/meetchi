@@ -1,5 +1,19 @@
 # Changelog
 
+## 2.0
+
+* **ZFS pools (TrueNAS, FreeNAS, Proxmox, Ubuntu on ZFS):** select all of the pool's drives together and Meetchi reads the pool itself, without the NAS.
+  * Single disks, mirrors, RAID-Z1, RAID-Z2 and RAID-Z3, and pools striped over several groups. A mirror works from one disk; RAID-Z works with one disk missing, rebuilt from parity.
+  * Every file system in the pool, in the same folders as on the NAS, with names, dates and every ZFS compression type (LZ4, Zstandard, gzip, LZJB, ZLE).
+  * Files that are only in a snapshot go to the Snapshots folder.
+  * Deleted files: ZFS never overwrites in place, so the pool's recent transactions still describe files deleted shortly before. Meetchi checks each one against ZFS's own checksums and reports whether it has been overwritten since.
+  * The TrueNAS boot pool is skipped.
+* **LVM thin volumes:** thin pools and the thin volumes and thin snapshots in them now open like any other volume (Proxmox and many Linux servers use them).
+* **LZFSE compressed Mac files** are now decoded, so every Apple-compressed file comes back whole. Checked on real compressed files made by macOS.
+* **Panasonic RW2 photos** are now found by the deep scan, named from their date and camera.
+* **Repair a video:** ProRes (from iPhones, Blackmagic and other pro cameras) and AV1 videos can now be repaired, as well as H.264 and H.265.
+* The apps include the `lz4` package, so ZFS pools read faster.
+
 ## 1.14
 
 * **Hindi (हिन्दी), Urdu (اردو) and Arabic (العربية)**, alongside English and Tamil. Pick one from the Language menu. Every phrase in the window is translated.

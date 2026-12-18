@@ -41,6 +41,10 @@ test_it raidz1-missing $O/rz1.json $W/z1a.img $W/z1c.img
 pool rz2 plain $O/rz2.json raidz2 $(img z2a) $(img z2b) $(img z2c) $(img z2d)
 test_it raidz2-missing $O/rz2.json $W/z2a.img $W/z2b.img $W/z2d.img
 
+# 4b. RAID-Z3 of five, one missing
+pool rz3 plain $O/rz3.json raidz3 $(img z3a) $(img z3b) $(img z3c) $(img z3d) $(img z3e)
+test_it raidz3-missing $O/rz3.json $W/z3a.img $W/z3c.img $W/z3d.img $W/z3e.img
+
 # 5. Two disks striped (two top level vdevs)
 pool str plain $O/str.json $(img s1) $(img s2)
 test_it stripe $O/str.json $W/s1.img $W/s2.img

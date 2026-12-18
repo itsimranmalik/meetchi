@@ -16,13 +16,14 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 |---|---|
 | Windows drives (NTFS) | Names, folders and dates, including deleted files. It reports whether each deleted file has been overwritten, and handles fragmented, sparse and compressed files. It finds lost partitions and works with a damaged boot sector or MFT. |
 | USB sticks, SD cards, cameras (FAT12/16/32, exFAT) | Names, folders and dates, including deleted files and folders and long file names |
-| Mac drives (APFS, HFS+) | Names, folders and dates, including deleted files that the drive's records still describe, files in APFS snapshots and Apple-compressed files. Rebuilds names and folders even when the APFS index is damaged. |
-| NAS drives (Synology, UGREEN, QNAP and others) | Select all of the NAS's drives together. Meetchi rebuilds the RAID set (RAID 0, 1, 5, 6, 10 or linear, with one disk missing where the RAID level allows) and any LVM volume (including Synology SHR), then recovers from the Btrfs, ext4 or XFS inside. On Btrfs this includes shared folders, snapshots, compressed files and deleted files. |
-| Linux drives (ext2/3/4, Btrfs, XFS) | All existing files with names and folders, plus deleted files on Btrfs |
+| Mac drives (APFS, HFS+) | Names, folders and dates, including deleted files that the drive's records still describe, files in APFS snapshots and Apple-compressed files (zlib, LZVN and LZFSE). Rebuilds names and folders even when the APFS index is damaged. |
+| NAS drives (Synology, UGREEN, QNAP and others) | Select all of the NAS's drives together. Meetchi rebuilds the RAID set (RAID 0, 1, 5, 6, 10 or linear, with one disk missing where the RAID level allows) and any LVM volume (including Synology SHR and thin volumes), then recovers from the Btrfs, ext4 or XFS inside. On Btrfs this includes shared folders, snapshots, compressed files and deleted files. |
+| ZFS pools (TrueNAS, FreeNAS, Proxmox, Ubuntu on ZFS) | Select all of the pool's drives together. Single disks, mirrors, RAID-Z1, RAID-Z2 and RAID-Z3 (with one disk missing) and striped pools. Every file system in the pool, with names, folders and dates, every compression type, files that are only in snapshots, and deleted files that the pool's recent transactions still describe. |
+| Linux drives (ext2/3/4, Btrfs, XFS, ZFS) | All existing files with names and folders, plus deleted files on Btrfs and ZFS |
 | iPhone and iPad backups (made by iTunes or Finder) | Photos, videos, WhatsApp media, message attachments, voice memos and app documents, with their real names and dates. A backup stores them under coded names, so Meetchi rebuilds them from its `Manifest.db`. |
-| Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, RAF), MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
+| Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, RAF, RW2), MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
 | Deleted partitions, wiped partition tables, reformatted drives | The lost partition search reads the whole drive for any file system Meetchi knows. It rebuilds it from whatever copy of its header survives, so a drive quick-formatted from one file system to another often still gives back its old files with names. |
-| Videos that won't play | "Repair a video" rebuilds the missing index of an MP4 or MOV, for example a recording cut off by a flat battery, using a video that plays from the same phone or camera. H.264 and H.265, with AAC or PCM sound. |
+| Videos that won't play | "Repair a video" rebuilds the missing index of an MP4 or MOV, for example a recording cut off by a flat battery, using a video that plays from the same phone or camera. H.264, H.265, ProRes and AV1, with AAC or PCM sound. |
 | Encrypted drives and backups | BitLocker drives open with their 48-digit recovery key or password (or no key, if BitLocker is suspended). Encrypted iPhone backups open with the backup password. The window asks for them and never saves them. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
 
@@ -210,15 +211,16 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * NTFS: deleted, fragmented, compressed and sparse files, a wiped partition table, boot sector and MFT record
 * FAT12/16/32 and exFAT, including deleted files and folders
 * ext3 and ext4 variants
-* NAS disks made with the real Linux tools on GitHub's machines (`NAS test disks` workflow): a Synology-style SHR (RAID 5 + LVM + Btrfs with shared folders, a snapshot, compression and deleted files), also with a disk missing; RAID 0/1/6/10 and linear arrays, striped LVM, Btrfs RAID 1 and XFS with 2,600 files
-* APFS (normal and case sensitive) and HFS+ disks made on GitHub's macOS machines (`Mac test disks` workflow): 3,000 files, fragmented files, hard links, compressed files, deleted files, an encrypted volume and a wiped APFS index
+* NAS disks made with the real Linux tools on GitHub's machines (`NAS test disks` workflow): a Synology-style SHR (RAID 5 + LVM + Btrfs with shared folders, a snapshot, compression and deleted files), also with a disk missing; RAID 0/1/6/10 and linear arrays, striped LVM, an LVM thin pool with ext4 and XFS thin volumes and a thin snapshot, Btrfs RAID 1 and XFS with 2,600 files
+* ZFS pools made with OpenZFS on GitHub's machines (`ZFS test pools` workflow): a TrueNAS-style disk with file systems using LZ4, Zstandard, gzip, LZJB and ZLE compression, a snapshot and deleted files; a mirror read from one disk; RAID-Z1 with 2,600 files, also with a disk missing; RAID-Z2 with a disk missing; a striped pool
+* APFS (normal and case sensitive) and HFS+ disks made on GitHub's macOS machines (`Mac test disks` workflow): 3,000 files, fragmented files, hard links, compressed files (zlib and LZFSE, small and large), deleted files, an encrypted volume and a wiped APFS index
 * A simulated WD My Cloud Home disk
 * Lost partitions: eight file systems on a drive with no partition table (`tests/lost_build.py`), and an ext4 drive quick-formatted as NTFS
 * The window in English and Tamil, light and dark, plus screenshots taken on GitHub's Windows and macOS machines (`tests/ci_screens.py`, Window screenshots workflow). Under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
 * Imaging with injected bad sectors and a resumed run
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`
 * Carving, and naming carved files from their dates, cameras, titles and tags, including real camera RAW samples
-* Video repair (`tests/video_repair_test.sh`, needs ffmpeg with libx264 and libx265)
+* Video repair (`tests/video_repair_test.sh`, needs ffmpeg with libx264, libx265, libsvtav1 and libaom): H.264, H.265, ProRes and AV1
 * BitLocker disks in all four Windows 10/11 modes, made on GitHub's Windows machines (`BitLocker test disks` workflow, `tests/bitlocker_verify.py`)
 * An encrypted iPhone backup (`tests/ios_encrypted_build.py`), also checked with the separate `iphone_backup_decrypt` tool
 
@@ -226,14 +228,14 @@ They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs
 
 ## Limits
 
-* NAS: LVM thin volumes, ZFS (TrueNAS) and Btrfs's own RAID 5/6 across several disks aren't supported yet. RAID 6 with two disks missing can't be rebuilt.
-* Zstandard compressed Btrfs files need the Meetchi app, Python 3.14, or the `zstandard` package when running the script.
+* NAS: Btrfs's own RAID 5/6 across several disks isn't supported yet. RAID 6 with two disks missing can't be rebuilt, and neither can RAID-Z2 or RAID-Z3 with two or more missing.
+* ZFS: encrypted datasets, dRAID, ZFS volumes (zvols) and pools from big-endian machines (old SPARC servers) aren't read. Deleted files are found only while the pool's last few dozen transactions still describe them, so the sooner the better.
+* Zstandard compressed Btrfs and ZFS files need the Meetchi app, Python 3.14, or the `zstandard` package when running the script. ZFS reads faster with the `lz4` package, which the app includes.
 * FileVault encrypted Mac volumes can't be read. BitLocker drives from Windows Vista (the first version of BitLocker) and BitLocker To Go on FAT drives from Vista aren't supported. The AES-CBC "diffuser" mode of Vista and 7 is supported but hasn't been tested on a real drive, because current Windows can't create it. Neither can the internal SSDs of Macs with a T2 or Apple silicon chip, which are encrypted by the hardware.
 * Deleted files on APFS: Meetchi finds those that older copies of the drive's index or snapshots still describe. Those copies are reused quickly, so after much use, names may be gone and only the deep scan finds the contents.
 * APFS snapshot reading has not been tested on a real snapshot, because they can't be made on GitHub's Mac machines.
-* LZFSE compressed Mac files are listed but not decoded yet.
 * SSDs with TRIM: deleted files are usually gone for good (see above).
 * Deleted files on ext4 cannot be rebuilt with names, because ext4 erases where the file was stored.
 * Carved videos that were stored in pieces on the disk may be incomplete.
-* Video repair: other video formats (ProRes, AV1, MJPEG) and sound formats (Opus, AC-3) aren't rebuilt yet. Videos that store frames out of order play, but some players may stutter. Panasonic RW2 and Minolta MRW photos aren't found by the deep scan, because their files don't record their own length.
+* Video repair: other video formats (MJPEG, VP9) and sound formats (Opus, AC-3) aren't rebuilt yet. Videos that store frames out of order play, but some players may stutter. Minolta MRW photos aren't found by the deep scan.
 * Not yet tested on real hardware. The image test fakes bad sectors in software. The Windows drive reading code, the macOS and Linux password prompts and the `.bat` launcher have not been run outside the GitHub build machines. The window has only been tested on Linux.
