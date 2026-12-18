@@ -54,7 +54,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.6"
+VERSION = "1.7"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -116,7 +116,14 @@ def safe_name(name):
 
 
 # Set when this process runs as the worker behind the graphical interface
-RUN = {"status": None, "stop": None, "owner": None, "outputs": [], "stopped": False, "select": None}
+RUN = {"status": None, "stop": None, "owner": None, "outputs": [], "stopped": False, "select": None,
+       "found": {}, "result": {}}
+
+
+def count_found(name):
+    """Tally files by kind (photos, videos...) so the window can show 'found so far'."""
+    cat = category_of(name)
+    RUN["found"][cat] = RUN["found"].get(cat, 0) + 1
 
 
 def write_status(**kw):
@@ -143,6 +150,7 @@ class Progress:
         self.label, self.total = label, max(1, total)
         self.t0 = time.time()
         self.last = 0
+        self.hist = []          # (time, done) over the last couple of minutes, for a steadier estimate
 
     def show(self, done, extra="", force=False):
         now = time.time()
@@ -153,10 +161,16 @@ class Progress:
         pct = 100.0 * done / self.total
         el = now - self.t0
         rate = done / el if el > 0 else 0
-        eta = (self.total - done) / rate if rate > 0 else 0
+        self.hist.append((now, done))
+        while len(self.hist) > 2 and now - self.hist[0][0] > 120:
+            self.hist.pop(0)
+        t0, d0 = self.hist[0]
+        recent = (done - d0) / (now - t0) if now - t0 > 5 else rate
+        speed = recent if recent > 0 else rate          # recent speed follows slow patches and bad areas
+        eta = (self.total - done) / speed if speed > 0 else 0
         if RUN["status"]:
-            write_status(label=self.label.strip(), pct=pct, done=done, total=self.total, rate=rate,
-                         eta=eta, extra=extra)
+            write_status(label=self.label.strip(), pct=pct, done=done, total=self.total, rate=speed,
+                         eta=eta, extra=extra, found=RUN["found"])
             return
         line = "\r%s %5.1f%%  %s/%s  %s/s  ETA %s  %s" % (
             self.label, pct, human(done), human(self.total), human(rate),
@@ -1548,6 +1562,7 @@ class Saver:
         return d, out
 
     def save(self, comps, size, mtime, cond, src_id, writer):
+        count_found(comps[-1])
         d, out = self.target(comps)
         saved = ""
         if not self.list_only and self.resume and os.path.isfile(long_path(out)) \
@@ -2378,6 +2393,7 @@ def cmd_recover(a):
                     k += 1
                 used.add(key)
                 cond = fs.condition(r, deleted)
+                count_found(name)
                 mt = r.mtime or (r.best_name()[4])
                 saved = ""
                 if not a.list_only:
@@ -3178,6 +3194,7 @@ def cmd_carve(a):
                 cond = "has unreadable sectors" if src.damaged(st, size) else "good"
                 w.writerow([os.path.join(*(folders + [name])), ext, st, size, cond, why or "no details inside"])
                 counts[ext] = counts.get(ext, 0) + 1
+                count_found(name)
                 if kind != "riff" or ext != "avi":
                     next_free = st + -(-size // align) * align
             pos += blk
@@ -3368,6 +3385,147 @@ def cmd_ios_backup(a):
         print("  report: %s" % os.path.join(a.outdir, "iPhone_backup%d_report.csv" % bi))
     if not a.list_only:
         print("\nCopied %d files into %s" % (total_files, a.outdir))
+
+
+# --------------------------------------------------------------------------
+# drive health (SMART), explained in plain words
+# --------------------------------------------------------------------------
+
+def find_smartctl():
+    import shutil
+    p = shutil.which("smartctl")
+    if p:
+        return p
+    for c in (r"C:\Program Files\smartmontools\bin\smartctl.exe", "/usr/local/sbin/smartctl",
+              "/opt/homebrew/bin/smartctl", "/usr/sbin/smartctl"):
+        if os.path.exists(c):
+            return c
+    return None
+
+
+def assess_smart(j):
+    """Verdict ('good', 'warning', 'failing') and plain-language findings from smartctl --json output."""
+    items, verdict = [], "good"
+
+    def bump(v):
+        nonlocal verdict
+        order = {"good": 0, "warning": 1, "failing": 2}
+        if order[v] > order[verdict]:
+            verdict = v
+
+    st = j.get("smart_status", {})
+    if st.get("passed") is False:
+        bump("failing")
+        items.append(("failing", "The drive's own self-check says it is failing."))
+    attrs = {a.get("id"): a.get("raw", {}).get("value", 0) for a in
+             j.get("ata_smart_attributes", {}).get("table", [])}
+    pend, offl, unc = attrs.get(197, 0), attrs.get(198, 0), attrs.get(187, 0)
+    realloc, crc = attrs.get(5, 0), attrs.get(199, 0)
+    if pend:
+        bump("failing")
+        items.append(("failing", "%d areas of the disk can't be read and are waiting to be replaced "
+                                 "(pending sectors)." % pend))
+    if offl or unc:
+        bump("failing")
+        items.append(("failing", "%d read errors the drive could not correct." % max(offl, unc)))
+    if realloc:
+        bump("failing" if realloc > 100 else "warning")
+        items.append(("warning", "The drive has already replaced %d damaged areas (reallocated sectors)." % realloc))
+    if crc:
+        bump("warning")
+        items.append(("warning", "%d errors on the connection between the drive and the computer. Try another "
+                                 "cable or USB port." % crc))
+    nv = j.get("nvme_smart_health_information_log") or {}
+    if nv:
+        if nv.get("critical_warning"):
+            bump("failing")
+            items.append(("failing", "The SSD reports a critical warning."))
+        if nv.get("media_errors"):
+            bump("warning")
+            items.append(("warning", "The SSD has recorded %d media errors." % nv["media_errors"]))
+        used = nv.get("percentage_used", 0)
+        if used >= 100:
+            bump("warning")
+            items.append(("warning", "The SSD is worn out (%d%% of its rated life used)." % used))
+        elif used:
+            items.append(("info", "%d%% of the SSD's rated life is used." % used))
+    temp = (j.get("temperature") or {}).get("current")
+    if temp:
+        if temp >= 55:
+            bump("warning")
+            items.append(("warning", "It is running hot (%d \u00b0C). Let it cool, and keep it out of enclosures "
+                                     "without airflow." % temp))
+        else:
+            items.append(("info", "Temperature %d \u00b0C." % temp))
+    hours = (j.get("power_on_time") or {}).get("hours")
+    if hours:
+        items.append(("info", "It has been switched on for %s hours in total (about %.1f years)." %
+                      ("{:,}".format(hours), hours / 8766.0)))
+    model = j.get("model_name") or j.get("model_family") or ""
+    if verdict == "good":
+        items.insert(0, ("good", "No warning signs found."))
+    return verdict, items, model
+
+
+def drive_health(dev):
+    """Health of a drive: (verdict, findings, model, how it was checked)."""
+    import json
+    smart = find_smartctl()
+    if smart:
+        d = dev
+        m = re.match(r"^\\\\\.\\PhysicalDrive(\d+)$", dev)
+        if m:
+            d = "/dev/pd" + m.group(1)                       # smartctl's name for Windows drives
+        if d.startswith("/dev/rdisk"):
+            d = d.replace("/dev/rdisk", "/dev/disk")
+        for extra in ([], ["-d", "sat"]):
+            try:
+                r = subprocess.run([smart, "-j", "-a"] + extra + [d], capture_output=True, text=True, timeout=60)
+                j = json.loads(r.stdout or "{}")
+            except Exception:
+                continue
+            if j.get("smart_status") or j.get("ata_smart_attributes") or j.get("nvme_smart_health_information_log"):
+                v, items, model = assess_smart(j)
+                return v, items, model, "smartctl"
+    if IS_WIN:
+        m = re.match(r"^\\\\\.\\PhysicalDrive(\d+)$", dev)
+        if m:
+            try:
+                out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                                      "$p = Get-PhysicalDisk | Where-Object { [string]$_.DeviceId -eq '%s' }; "
+                                      "$c = $p | Get-StorageReliabilityCounter; [pscustomobject]@{ Health = "
+                                      "[string]$p.HealthStatus; Model = $p.FriendlyName; Unc = $c.ReadErrorsUncorrected; "
+                                      "Temp = $c.Temperature; Wear = $c.Wear; Hours = $c.PowerOnHours } | "
+                                      "ConvertTo-Json" % m.group(1)],
+                                     capture_output=True, text=True, timeout=60, creationflags=0x08000000).stdout
+                w = json.loads(out or "{}")
+                j = {"smart_status": {"passed": None if w.get("Health") in (None, "", "Healthy") else False},
+                     "temperature": {"current": w.get("Temp")} if w.get("Temp") else {},
+                     "power_on_time": {"hours": w.get("Hours")} if w.get("Hours") else {},
+                     "ata_smart_attributes": {"table": [{"id": 187, "raw": {"value": w.get("Unc") or 0}}]},
+                     "model_name": w.get("Model", "")}
+                if w.get("Wear"):
+                    j["nvme_smart_health_information_log"] = {"percentage_used": w["Wear"]}
+                if w:
+                    v, items, model = assess_smart(j)
+                    if w.get("Health") not in (None, "", "Healthy"):
+                        items.insert(0, ("failing", "Windows reports the drive's health as '%s'." % w["Health"]))
+                    return v, items, model, "Windows"
+            except Exception:
+                pass
+    return "unknown", [("info", "This drive doesn't report its health here. Drives in USB enclosures often "
+                                "hide it. Installing smartmontools (smartctl) can help.")], "", ""
+
+
+def cmd_health(a):
+    v, items, model, how = drive_health(a.device)
+    RUN["result"]["health"] = {"verdict": v, "items": items, "model": model, "how": how}
+    print("Drive health: %s%s" % (v.upper(), (" (" + model + ")") if model else ""))
+    for kind, text in items:
+        print("  - " + text)
+    if v == "failing":
+        print("Advice: clone the drive first (the 'image' command, or 'It's slow, noisy or shows errors' in the "
+              "window), then recover from the copy.")
 
 
 # --------------------------------------------------------------------------
@@ -4048,6 +4206,398 @@ def run_gui():
     root.mainloop()
 
 
+# --------------------------------------------------------------------------
+# languages: English text is the key; translations can live in this file or in
+# JSON files under <settings folder>/languages/<code>.json ({"_name": "Español", ...})
+# --------------------------------------------------------------------------
+
+TA = {
+    "_name": "தமிழ்",
+    "%d  %s": "{0}  {1}",
+    "%s…": "{0}…",
+    "Drive": "டிரைவ்", "Options": "விருப்பங்கள்", "Scan": "ஸ்கேன்", "Choose files": "கோப்புகளைத் தேர்வுசெய்",
+    "Done": "முடிந்தது", "All": "அனைத்தும்", "Photos": "புகைப்படங்கள்", "Videos": "வீடியோக்கள்",
+    "Documents": "ஆவணங்கள்", "Music": "இசை", "Archives": "சுருக்கக் கோப்புகள்", "Email": "மின்னஞ்சல்",
+    "Other": "மற்றவை", "Language": "மொழி", "%s (%d)": "{0} ({1})",
+    "good": "நன்று", "possibly overwritten %d%%": "மேலெழுதப்பட்டிருக்கலாம் {0}%",
+    "has unreadable sectors": "படிக்க முடியாத பகுதிகள் உள்ளன", "MFT entry damaged": "MFT பதிவு சேதமடைந்துள்ளது",
+    "incomplete (cluster chain broken)": "முழுமையில்லை", "size differs from database": "அளவு வேறுபடுகிறது",
+    "Tamil letters may not display correctly on Linux (a limit of the Tk toolkit). Windows and Mac show them "
+    "properly.": "Linux-இல் தமிழ் எழுத்துகள் சரியாகத் தெரியாமல் போகலாம் (Tk கருவியின் வரம்பு). Windows, Mac-இல் "
+                 "சரியாகத் தெரியும்.", "☾  Dark": "☾  இருண்ட", "☀  Light": "☀  வெளிச்சம்",
+    "Recover files from hard drives, SSDs, USB sticks, memory cards and iPhone backups":
+        "ஹார்ட் டிரைவ், SSD, USB ஸ்டிக், மெமரி கார்டு, iPhone காப்புப்பிரதிகளிலிருந்து கோப்புகளை மீட்டெடுங்கள்",
+    "‹  Back": "‹  பின்செல்", "Next  ›": "அடுத்து  ›",
+    "Which drive are your files on?": "உங்கள் கோப்புகள் எந்த டிரைவில் உள்ளன?",
+    "Connect the drive first. If it clicks, grinds or does not spin, stop here and use a professional recovery "
+    "service. If Windows offers to format the drive, always say no.":
+        "முதலில் டிரைவை இணைக்கவும். அது கிளிக் சத்தம் இட்டால், உரசும் சத்தம் வந்தால் அல்லது சுழலவில்லை என்றால், "
+        "இங்கேயே நிறுத்தி ஒரு தொழில்முறை மீட்பு சேவையை அணுகவும். டிரைவை ஃபார்மேட் செய்யுமாறு Windows கேட்டால், "
+        "எப்போதும் வேண்டாம் என்று சொல்லுங்கள்.",
+    "Contains": "உள்ளடக்கம்", "Size": "அளவு", "Used": "பயன்பாட்டில்", "Type": "வகை", "Health": "ஆரோக்கியம்",
+    "↻  Refresh": "↻  புதுப்பி", "Or recover from:": "அல்லது இதிலிருந்து மீட்டெடு:",
+    "iPhone/iPad backup…": "iPhone/iPad காப்புப்பிரதி…", "Disk image file…": "டிஸ்க் இமேஜ் கோப்பு…",
+    "Drive letter…": "டிரைவ் எழுத்து…", "Check drive health": "டிரைவின் ஆரோக்கியத்தைச் சரிபார்",
+    "nothing this computer can read": "இந்தக் கணினியால் படிக்கக்கூடியது எதுவும் இல்லை",
+    "[your system drive]": "[உங்கள் கணினியின் முதன்மை டிரைவ்]",
+    "This is the drive your computer runs from. Recovery from it is slower and less complete while it is in use, "
+    "and you must save files to a different drive.":
+        "உங்கள் கணினி இயங்குவது இந்த டிரைவிலிருந்துதான். அது பயன்பாட்டில் இருக்கும்போது மீட்பு மெதுவாகவும் "
+        "முழுமையில்லாமலும் இருக்கும்; மீட்ட கோப்புகளை வேறொரு டிரைவில் சேமிக்க வேண்டும்.",
+    "SSDs usually erase deleted files within moments (TRIM), so deleted files are rarely recoverable. Files on a "
+    "damaged or unreadable SSD usually are.":
+        "SSD-கள் நீக்கப்பட்ட கோப்புகளைப் பொதுவாகச் சில நொடிகளிலேயே அழித்துவிடும் (TRIM), எனவே நீக்கப்பட்ட "
+        "கோப்புகளை மீட்பது அரிது. ஆனால் சேதமடைந்த அல்லது படிக்க முடியாத SSD-யில் உள்ள கோப்புகளைப் பெரும்பாலும் "
+        "மீட்கலாம்.",
+    "Windows reports this drive's health as '%s'. Choose 'It's slow, noisy or shows errors' on the next page.":
+        "இந்த டிரைவின் நிலை '{0}' என்று Windows தெரிவிக்கிறது. அடுத்த பக்கத்தில் 'மெதுவாக இயங்குகிறது…' என்ற "
+        "விருப்பத்தைத் தேர்வுசெய்யவும்.",
+    "Selected: %s": "தேர்வு: {0}",
+    "Backups found on this computer:": "இந்தக் கணினியில் கண்ட காப்புப்பிரதிகள்:",
+    "Choose one of these, or another backup folder. It can also be a backup you recovered from another drive.":
+        "இவற்றில் ஒன்றையோ வேறொரு காப்புப்பிரதி கோப்புறையையோ தேர்வுசெய்யவும். வேறொரு டிரைவிலிருந்து நீங்கள் "
+        "மீட்டெடுத்த காப்புப்பிரதியாகவும் இருக்கலாம்.",
+    "Choose the iPhone or iPad backup folder, or the Backup folder that holds several. It can also be a backup you "
+    "recovered from another drive.":
+        "iPhone அல்லது iPad காப்புப்பிரதி கோப்புறையையோ, பலவற்றைக் கொண்ட Backup கோப்புறையையோ தேர்வுசெய்யவும். "
+        "வேறொரு டிரைவிலிருந்து நீங்கள் மீட்டெடுத்த காப்புப்பிரதியாகவும் இருக்கலாம்.",
+    "On a Mac, give Meetchi Full Disk Access in System Settings > Privacy & Security if the folder appears empty.":
+        "Mac-இல் கோப்புறை காலியாகத் தெரிந்தால், System Settings > Privacy & Security பகுதியில் Meetchi-க்கு "
+        "Full Disk Access அனுமதி கொடுக்கவும்.",
+    "iPhone or iPad backup folder": "iPhone அல்லது iPad காப்புப்பிரதி கோப்புறை",
+    "No iPhone or iPad backup was found there. A backup folder contains a file called Manifest.plist.":
+        "அங்கே iPhone அல்லது iPad காப்புப்பிரதி எதுவும் இல்லை. காப்புப்பிரதி கோப்புறையில் Manifest.plist என்ற "
+        "கோப்பு இருக்கும்.",
+    "iPhone/iPad backup in %s": "{0} இல் உள்ள iPhone/iPad காப்புப்பிரதி",
+    "Choose a disk image file": "டிஸ்க் இமேஜ் கோப்பைத் தேர்வுசெய்யவும்",
+    "Disk image %s": "டிஸ்க் இமேஜ் {0}",
+    "Drive letter to recover from (for example E).": "மீட்டெடுக்க வேண்டிய டிரைவ் எழுத்து (எ.கா. E).",
+    "Use this for a BitLocker drive after unlocking it in Windows.":
+        "BitLocker டிரைவை Windows-இல் திறந்த பிறகு இதைப் பயன்படுத்தவும்.",
+    "Drive %s:": "டிரைவ் {0}:",
+    "Recovering from: %s": "மீட்டெடுக்கப்படுவது: {0}",
+    "Where should recovered files be saved?": "மீட்ட கோப்புகளை எங்கே சேமிக்க வேண்டும்?",
+    "Choose folder…": "கோப்புறையைத் தேர்வுசெய்…",
+    "What are you looking for?": "நீங்கள் எதைத் தேடுகிறீர்கள்?", "Everything": "எல்லாம்",
+    "Only files that were deleted": "நீக்கப்பட்ட கோப்புகள் மட்டும்",
+    "How is the drive behaving?": "டிரைவ் எப்படி இயங்குகிறது?",
+    "It works, but files are missing, deleted, or it shows as RAW / asks to be formatted":
+        "இயங்குகிறது, ஆனால் கோப்புகள் காணவில்லை, நீக்கப்பட்டுவிட்டன, அல்லது RAW எனக் காட்டுகிறது / ஃபார்மேட் "
+        "செய்யக் கேட்கிறது",
+    "It's slow, freezes, makes noises or shows read errors  (Meetchi copies the whole drive first, then works on "
+    "the copy)":
+        "மெதுவாக இயங்குகிறது, உறைகிறது, சத்தம் இடுகிறது அல்லது படிப்புப் பிழைகள் காட்டுகிறது  (Meetchi முதலில் "
+        "முழு டிரைவையும் நகலெடுத்து, அந்த நகலில் வேலை செய்யும்)",
+    "Save the drive copy as:": "டிரைவ் நகலைச் சேமிக்கும் இடம்:",
+    "Recover everything straight away, without showing the list first":
+        "பட்டியலைக் காட்டாமல் எல்லாவற்றையும் உடனே மீட்டெடு",
+    "Also run a deep scan for files whose names are lost (slow; finds photos, videos and documents by their "
+    "content)":
+        "பெயர்கள் தொலைந்த கோப்புகளுக்கும் ஆழ்ந்த ஸ்கேன் செய் (மெதுவானது; புகைப்படங்கள், வீடியோக்கள், ஆவணங்களை "
+        "அவற்றின் உள்ளடக்கத்தைக் கொண்டு கண்டுபிடிக்கும்)",
+    "Start scan  ›": "ஸ்கேன் தொடங்கு  ›", "▾  Advanced": "▾  மேம்பட்டவை", "▸  Advanced": "▸  மேம்பட்டவை",
+    "The copy needs %s of free space, on a different healthy drive.":
+        "இந்த நகலுக்கு வேறொரு நல்ல டிரைவில் {0} காலி இடம் தேவை.",
+    "as much space as the drive": "டிரைவின் அளவுக்கு இணையான",
+    "Folder to save recovered files": "மீட்ட கோப்புகளைச் சேமிக்கும் கோப்புறை",
+    "Save the drive copy as": "டிரைவ் நகலைச் சேமிக்கும் இடம்",
+    "This folder is on the drive you are recovering. Saving there would overwrite the files you want back. Choose "
+    "a folder on another drive.":
+        "இந்தக் கோப்புறை நீங்கள் மீட்டெடுக்கும் டிரைவிலேயே உள்ளது. அங்கே சேமித்தால் நீங்கள் திரும்பப் பெற "
+        "விரும்பும் கோப்புகள் அழிந்துவிடும். வேறொரு டிரைவில் உள்ள கோப்புறையைத் தேர்வுசெய்யவும்.",
+    "%s free there": "அங்கே {0} காலி இடம் உள்ளது",
+    "Choose a folder to save the recovered files in.": "மீட்ட கோப்புகளைச் சேமிக்க ஒரு கோப்புறையைத் தேர்வுசெய்யவும்.",
+    "Please choose a folder on a different drive from the one you are recovering.":
+        "நீங்கள் மீட்டெடுக்கும் டிரைவ் அல்லாத வேறொரு டிரைவில் உள்ள கோப்புறையைத் தேர்வுசெய்யவும்.",
+    "Can't use that folder: %s": "அந்தக் கோப்புறையைப் பயன்படுத்த முடியவில்லை: {0}",
+    "Reading the iPhone backup": "iPhone காப்புப்பிரதியைப் படிக்கிறது",
+    "Choose where to save the drive copy.": "டிரைவ் நகலை எங்கே சேமிப்பது என்று தேர்வுசெய்யவும்.",
+    "The drive copy can't be saved on the drive being recovered.":
+        "மீட்டெடுக்கப்படும் டிரைவிலேயே டிரைவ் நகலைச் சேமிக்க முடியாது.",
+    "Only %s is free there but the copy needs %s. Continue anyway?":
+        "அங்கே {0} மட்டுமே காலியாக உள்ளது, ஆனால் நகலுக்கு {1} தேவை. இருந்தாலும் தொடரவா?",
+    "Copying the drive (bad areas last)": "டிரைவை நகலெடுக்கிறது (சேதமான பகுதிகள் கடைசியாக)",
+    "Looking for files": "கோப்புகளைத் தேடுகிறது", "Recovering files": "கோப்புகளை மீட்டெடுக்கிறது",
+    "Deep scan": "ஆழ்ந்த ஸ்கேன்", "Starting…": "தொடங்குகிறது…", "Stopping…": "நிறுத்துகிறது…",
+    "You can leave this running. Meetchi keeps the computer awake and lets you know when it's done. If you stop "
+    "it, it carries on from the same place next time.":
+        "இதை இயங்க விட்டுவிடலாம். Meetchi கணினியைத் தூங்கவிடாமல் வைத்திருக்கும், முடிந்ததும் உங்களுக்குத் "
+        "தெரிவிக்கும். நீங்கள் நிறுத்தினால், அடுத்த முறை அதே இடத்திலிருந்து தொடரும்.",
+    "▸  Show details": "▸  விவரங்களைக் காட்டு", "▾  Hide details": "▾  விவரங்களை மறை",
+    "Stop": "நிறுத்து", "Continue": "தொடர்", "Try again": "மீண்டும் முயல்",
+    "%.1f%%    %s of %s    %s/s    about %s left    %s": "{0}%    {1} / {2}    {3}/வி    சுமார் {4} மீதம்    {5}",
+    "Found so far:": "இதுவரை கிடைத்தவை:",
+    "Stopped. Press Continue to carry on where it left off.":
+        "நிறுத்தப்பட்டது. விட்ட இடத்திலிருந்து தொடர 'தொடர்' என்பதை அழுத்தவும்.",
+    "This drive is encrypted, so its files can't be read directly.":
+        "இந்த டிரைவ் மறையாக்கம் (encryption) செய்யப்பட்டுள்ளது, எனவே அதன் கோப்புகளை நேரடியாகப் படிக்க முடியாது.",
+    "BitLocker: unlock it in Windows (enter the password or recovery key), then choose 'Drive letter' on the first "
+    "page and enter its letter.":
+        "BitLocker: Windows-இல் அதைத் திறக்கவும் (கடவுச்சொல் அல்லது மீட்பு விசையை உள்ளிடவும்), பிறகு முதல் "
+        "பக்கத்தில் 'டிரைவ் எழுத்து' என்பதைத் தேர்வுசெய்து அதன் எழுத்தை உள்ளிடவும்.",
+    "LUKS (Linux): unlock it with cryptsetup, then choose /dev/mapper/NAME.":
+        "LUKS (Linux): cryptsetup மூலம் திறந்து, பிறகு /dev/mapper/NAME என்பதைத் தேர்வுசெய்யவும்.",
+    "No readable iPhone or iPad backup was found there.":
+        "அங்கே படிக்கக்கூடிய iPhone அல்லது iPad காப்புப்பிரதி எதுவும் இல்லை.",
+    "No readable file system was found on this drive.":
+        "இந்த டிரைவில் படிக்கக்கூடிய கோப்பு முறைமை (file system) எதுவும் இல்லை.",
+    "Run a deep scan? It finds photos, videos and documents by their content and names them from the details "
+    "inside them where it can.":
+        "ஆழ்ந்த ஸ்கேன் செய்யவா? இது புகைப்படங்கள், வீடியோக்கள், ஆவணங்களை அவற்றின் உள்ளடக்கத்தைக் கொண்டு "
+        "கண்டுபிடித்து, முடிந்தவரை அவற்றுக்குள் உள்ள விவரங்களைக் கொண்டு பெயரிடும்.",
+    "Administrator permission is needed to read this drive.":
+        "இந்த டிரைவைப் படிக்க நிர்வாகி (Administrator) அனுமதி தேவை.",
+    "Something went wrong (code %s). Open 'Show details' to see why.":
+        "ஏதோ தவறு நடந்தது (குறியீடு {0}). காரணத்தை அறிய 'விவரங்களைக் காட்டு' என்பதைத் திறக்கவும்.",
+    "Scan finished: %d files found": "ஸ்கேன் முடிந்தது: {0} கோப்புகள் கிடைத்தன",
+    "Recovery finished": "மீட்பு முடிந்தது",
+    "choose files from the scan": "ஸ்கேனில் கிடைத்த கோப்புகளைத் தேர்வுசெய்ய", "carry on": "தொடர",
+    "You have an unfinished recovery from %s:": "{0} அன்று தொடங்கிய முடிக்கப்படாத மீட்பு ஒன்று உள்ளது:",
+    "saving to %s": "சேமிக்கும் இடம்: {0}", "Do you want to %s?": "{0} விரும்புகிறீர்களா?",
+    "Found %d files (%s). Tick the ones you want back.":
+        "{0} கோப்புகள் கிடைத்தன ({1}). திரும்பப் பெற விரும்புவதைத் தேர்வுசெய்யவும்.",
+    "Search:": "தேடு:", "Still there": "இன்னும் உள்ளவை", "Deleted": "நீக்கப்பட்டவை",
+    "Hide files that may be damaged": "சேதமடைந்திருக்கக்கூடிய கோப்புகளை மறை",
+    "Name": "பெயர்", "Modified": "மாற்றிய தேதி", "Condition": "நிலை", "Folder": "கோப்புறை",
+    "Preview": "முன்னோட்டம்", "Open": "திற", "Loading…": "ஏற்றுகிறது…",
+    "Click a file to see its details.": "விவரங்களைப் பார்க்க ஒரு கோப்பைக் கிளிக் செய்யவும்.",
+    "Tick all shown": "காட்டப்பட்ட அனைத்தையும் தேர்வுசெய்", "Untick all": "தேர்வுகளை நீக்கு",
+    "Deep scan for more…": "மேலும் கண்டுபிடிக்க ஆழ்ந்த ஸ்கேன்…",
+    "Recover ticked files  ›": "தேர்ந்தெடுத்தவற்றை மீட்டெடு  ›",
+    "All folders (%d)": "அனைத்துக் கோப்புறைகளும் ({0})",
+    "%d ticked (%s)%s": "{0} தேர்வு ({1}){2}",
+    "(showing first 20,000; use search or folders to narrow)":
+        "(முதல் 20,000 மட்டும் காட்டப்படுகிறது; தேடல் அல்லது கோப்புறைகளைக் கொண்டு குறைக்கவும்)",
+    "Couldn't load a preview of this file.": "இந்தக் கோப்பின் முன்னோட்டத்தைக் காட்ட முடியவில்லை.",
+    "No preview for this type here. Click Open to view it in its usual app.":
+        "இந்த வகைக்கு இங்கே முன்னோட்டம் இல்லை. அதன் வழக்கமான செயலியில் பார்க்க 'திற' என்பதைக் கிளிக் செய்யவும்.",
+    "Tick the files you want back first (click the box at the start of each row, or use 'Tick all shown').":
+        "முதலில் திரும்பப் பெற விரும்பும் கோப்புகளைத் தேர்வுசெய்யவும் (ஒவ்வொரு வரிசையின் தொடக்கத்தில் உள்ள "
+        "பெட்டியைக் கிளிக் செய்யவும், அல்லது 'காட்டப்பட்ட அனைத்தையும் தேர்வுசெய்' என்பதைப் பயன்படுத்தவும்).",
+    "Recovering %d files": "{0} கோப்புகளை மீட்டெடுக்கிறது",
+    "A deep scan reads the whole drive looking for photos, videos, music and documents by their content, including "
+    "ones whose names are gone. It can take hours on a large drive. Start it?":
+        "ஆழ்ந்த ஸ்கேன், பெயர்கள் தொலைந்தவை உட்பட புகைப்படங்கள், வீடியோக்கள், இசை, ஆவணங்களை அவற்றின் "
+        "உள்ளடக்கத்தைக் கொண்டு தேட முழு டிரைவையும் படிக்கும். பெரிய டிரைவில் இதற்குப் பல மணிநேரம் ஆகலாம். தொடங்கவா?",
+    "Recovered %d files (%s)": "{0} கோப்புகள் மீட்டெடுக்கப்பட்டன ({1})",
+    "Saved in %s": "சேமித்த இடம்: {0}", "%d file": "{0} கோப்பு", "%d files": "{0} கோப்புகள்",
+    "%d of these came from the deep scan and are in the Carved folder, named from the details inside them where "
+    "possible.":
+        "இவற்றில் {0} ஆழ்ந்த ஸ்கேனில் கிடைத்தவை; அவை Carved கோப்புறையில், முடிந்தவரை அவற்றுக்குள் உள்ள "
+        "விவரங்களைக் கொண்டு பெயரிடப்பட்டுள்ளன.",
+    "%d files may be damaged (part of them was unreadable or overwritten).":
+        "{0} கோப்புகள் சேதமடைந்திருக்கலாம் (அவற்றின் ஒரு பகுதியைப் படிக்க முடியவில்லை அல்லது மேலெழுதப்பட்டுவிட்டது).",
+    "Show them": "அவற்றைக் காட்டு", "All recovered files look complete.": "மீட்டெடுத்த அனைத்துக் கோப்புகளும் முழுமையாக உள்ளன.",
+    "Open the folder": "கோப்புறையைத் திற", "Recover from another drive": "வேறொரு டிரைவிலிருந்து மீட்டெடு",
+    "Files that may be damaged": "சேதமடைந்திருக்கக்கூடிய கோப்புகள்", "Close": "மூடு",
+    "Checking the drive's health…": "டிரைவின் ஆரோக்கியம் சரிபார்க்கப்படுகிறது…",
+    "Drive health": "டிரைவின் ஆரோக்கியம்", "Looks healthy": "நல்ல நிலையில் உள்ளது",
+    "Some warning signs": "சில எச்சரிக்கை அறிகுறிகள்", "This drive is failing": "இந்த டிரைவ் பழுதடைந்து வருகிறது",
+    "Health unknown": "நிலை தெரியவில்லை", "Select a drive in the list first.": "முதலில் பட்டியலில் ஒரு டிரைவைத் தேர்வுசெய்யவும்.",
+    "Copy the drive first. Meetchi has chosen 'It's slow, freezes, makes noises or shows read errors' for you on "
+    "the next page.":
+        "முதலில் டிரைவை நகலெடுக்கவும். அடுத்த பக்கத்தில் 'மெதுவாக இயங்குகிறது…' என்ற விருப்பத்தை Meetchi "
+        "உங்களுக்காகத் தேர்வுசெய்துவிட்டது.",
+    "The drive's own self-check says it is failing.": "டிரைவின் சொந்தச் சுய பரிசோதனை அது பழுதடைந்து வருவதாகக் கூறுகிறது.",
+    "%d areas of the disk can't be read and are waiting to be replaced (pending sectors).":
+        "டிஸ்கின் {0} பகுதிகளைப் படிக்க முடியவில்லை; அவை மாற்றப்படக் காத்திருக்கின்றன (pending sectors).",
+    "%d read errors the drive could not correct.": "டிரைவால் சரிசெய்ய முடியாத {0} படிப்புப் பிழைகள்.",
+    "The drive has already replaced %d damaged areas (reallocated sectors).":
+        "டிரைவ் ஏற்கனவே {0} சேதமடைந்த பகுதிகளை மாற்றியுள்ளது (reallocated sectors).",
+    "%d errors on the connection between the drive and the computer. Try another cable or USB port.":
+        "டிரைவுக்கும் கணினிக்கும் இடையிலான இணைப்பில் {0} பிழைகள். வேறொரு கேபிள் அல்லது USB போர்ட்டை முயற்சிக்கவும்.",
+    "The SSD reports a critical warning.": "SSD ஒரு முக்கியமான எச்சரிக்கையைத் தெரிவிக்கிறது.",
+    "The SSD has recorded %d media errors.": "SSD {0} மீடியா பிழைகளைப் பதிவு செய்துள்ளது.",
+    "The SSD is worn out (%d%% of its rated life used).":
+        "SSD தேய்ந்துவிட்டது (அதன் மதிப்பிடப்பட்ட ஆயுளில் {0}% பயன்படுத்தப்பட்டுவிட்டது).",
+    "%d%% of the SSD's rated life is used.": "SSD-யின் மதிப்பிடப்பட்ட ஆயுளில் {0}% பயன்படுத்தப்பட்டுள்ளது.",
+    "It is running hot (%d °C). Let it cool, and keep it out of enclosures without airflow.":
+        "அது சூடாக இயங்குகிறது ({0} °C). குளிர விடவும்; காற்றோட்டம் இல்லாத பெட்டிகளில் வைக்க வேண்டாம்.",
+    "Temperature %d °C.": "வெப்பநிலை {0} °C.",
+    "It has been switched on for %s hours in total (about %.1f years).":
+        "இது மொத்தம் {0} மணிநேரம் இயங்கியுள்ளது (சுமார் {1} ஆண்டுகள்).",
+    "No warning signs found.": "எச்சரிக்கை அறிகுறிகள் எதுவும் இல்லை.",
+    "This drive doesn't report its health here. Drives in USB enclosures often hide it. Installing smartmontools "
+    "(smartctl) can help.":
+        "இந்த டிரைவ் தனது நிலையை இங்கே தெரிவிக்கவில்லை. USB பெட்டிகளில் உள்ள டிரைவ்கள் பெரும்பாலும் இதை "
+        "மறைக்கும். smartmontools (smartctl) நிறுவினால் உதவக்கூடும்.",
+    "Windows reports the drive's health as '%s'.": "டிரைவின் நிலை '{0}' என்று Windows தெரிவிக்கிறது.",
+}
+
+LANG = {"code": "en", "tables": {"ta": TA}}
+_TPL = {}
+
+
+def _template_regex(key):
+    rx = _TPL.get(key)
+    if rx is None:
+        parts = re.split(r"(%%|%\.\d+f|%[dsf])", key)
+        out = []
+        for p in parts:
+            if p == "%%":
+                out.append("%")
+            elif p == "%d":
+                out.append(r"(-?[\d,]+)")
+            elif p in ("%s",):
+                out.append(r"(.*?)")
+            elif p and p.startswith("%") and p.endswith("f"):
+                out.append(r"(-?[\d.]+)")
+            else:
+                out.append(re.escape(p))
+        rx = _TPL[key] = re.compile("^" + "".join(out) + "$", re.S)
+    return rx
+
+
+def load_languages():
+    """Built-in Tamil plus any <settings folder>/languages/<code>.json files."""
+    import json
+    d = os.path.join(config_dir(), "languages")
+    try:
+        for n in os.listdir(d):
+            if n.endswith(".json"):
+                with open(os.path.join(d, n), encoding="utf-8") as f:
+                    LANG["tables"][n[:-5]] = json.load(f)
+    except OSError:
+        pass
+
+
+def tr(text):
+    """Translate UI text into the current language. Text with numbers or names in it matches %d/%s templates."""
+    if LANG["code"] == "en" or not isinstance(text, str) or not text.strip():
+        return text
+    table = LANG["tables"].get(LANG["code"], {})
+    m = re.match(r"^(\s*)(.*?)(\s*)$", text, re.S)
+    lead, core, trail = m.groups()
+    if core in table and table[core]:
+        return lead + table[core] + trail
+    for key, val in table.items():
+        if "%" in key and val:
+            mm = _template_regex(key).match(core)
+            if mm:
+                return lead + val.format(*[tr(g) for g in mm.groups()]) + trail
+    if "\n" in core:
+        return lead + "\n".join(tr(line) for line in core.split("\n")) + trail
+    return text
+
+
+def cmd_lang_template(a):
+    """Write a translation template: every English phrase the window uses, with an empty translation."""
+    import json
+    data = {"_name": "Language name in that language"}
+    data.update({k: "" for k in TA if k != "_name"})
+    with open(a.out, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+    print("Wrote %d phrases to %s. Fill in the translations, save it as <language code>.json in %s, "
+          "and pick it from the language menu." % (len(data) - 1, a.out, os.path.join(config_dir(), "languages")))
+
+
+def _translating(cls):
+    """A widget class whose 'text' option is translated when set."""
+    class W(cls):
+        def __init__(self, master=None, **kw):
+            if "text" in kw:
+                kw["text"] = tr(kw["text"])
+            cls.__init__(self, master, **kw)
+
+        def configure(self, cnf=None, **kw):
+            if "text" in kw:
+                kw["text"] = tr(kw["text"])
+            return cls.configure(self, cnf, **kw)
+        config = configure
+
+    W.__name__ = cls.__name__
+    return W
+
+
+class _TtkProxy:
+    def __init__(self, ttk):
+        self._ttk = ttk
+        for n in ("Label", "Button", "Checkbutton", "Radiobutton", "LabelFrame"):
+            setattr(self, n, _translating(getattr(ttk, n)))
+
+        class Treeview(ttk.Treeview):
+            def heading(self, column, option=None, **kw):
+                if "text" in kw:
+                    kw["text"] = tr(kw["text"])
+                return ttk.Treeview.heading(self, column, option, **kw)
+
+            def insert(self, parent, index, iid=None, **kw):
+                if "text" in kw:
+                    kw["text"] = tr(kw["text"])
+                return ttk.Treeview.insert(self, parent, index, iid, **kw)
+        self.Treeview = Treeview
+
+    def __getattr__(self, name):
+        return getattr(self._ttk, name)
+
+
+class _DialogProxy:
+    """messagebox / filedialog wrapper that translates titles and messages."""
+
+    def __init__(self, mod):
+        self._mod = mod
+
+    def __getattr__(self, name):
+        fn = getattr(self._mod, name)
+        if not callable(fn):
+            return fn
+
+        def call(*args, **kw):
+            args = [tr(x) if isinstance(x, str) else x for x in args]
+            for k in ("title", "message"):
+                if k in kw:
+                    kw[k] = tr(kw[k])
+            return fn(*args, **kw)
+        return call
+
+
+def os_prefers_dark():
+    try:
+        if IS_WIN:
+            import winreg
+            k = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
+                               r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            return winreg.QueryValueEx(k, "AppsUseLightTheme")[0] == 0
+        if sys.platform == "darwin":
+            r = subprocess.run(["defaults", "read", "-g", "AppleInterfaceStyle"], capture_output=True, text=True)
+            return "Dark" in r.stdout
+        r = subprocess.run(["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                           capture_output=True, text=True, timeout=5)
+        return "dark" in r.stdout
+    except Exception:
+        return False
+
+
+def load_settings():
+    import json
+    try:
+        with open(os.path.join(config_dir(), "settings.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_settings(s):
+    import json
+    try:
+        with open(os.path.join(config_dir(), "settings.json"), "w") as f:
+            json.dump(s, f)
+    except OSError:
+        pass
+
+
+PALETTES = {
+    "light": {"bg": "#F3F7F6", "surface": "#FFFFFF", "fg": "#132B2A", "muted": "#566866", "accent": "#12707A",
+              "accent_hover": "#0E5C64", "on_accent": "#FFFFFF", "border": "#D3DEDC", "select": "#CDE7E4",
+              "warn": "#B3261E", "good": "#2E7D32", "heading": "#0A3A42", "step": "#8A9897", "amber": "#C77D0A"},
+    "dark": {"bg": "#0E1C1E", "surface": "#152A2D", "fg": "#E4F0EE", "muted": "#93AAA7", "accent": "#2BA3AE",
+             "accent_hover": "#3BB7C2", "on_accent": "#06191B", "border": "#28444A", "select": "#1F4D52",
+             "warn": "#FF8A80", "good": "#81C995", "heading": "#BFE6E3", "step": "#6F8A88", "amber": "#F5A524"},
+}
+TAMIL_FONTS = ("Nirmala UI", "Latha", "Tamil Sangam MN", "Tamil MN", "Noto Sans Tamil", "Noto Sans Tamil UI",
+               "Lohit Tamil")
+
+
 TEAL, TEAL_DARK, AMBER, RED, GREEN, GREY = "#12707A", "#0A3A42", "#F5A524", "#B3261E", "#2E7D32", "#8A8A8A"
 STEPS = [("source", "Drive"), ("options", "Options"), ("run", "Scan"), ("results", "Choose files"), ("finish", "Done")]
 CATS = [("all", "All"), ("photos", "Photos"), ("videos", "Videos"), ("documents", "Documents"),
@@ -4056,7 +4606,9 @@ CATS = [("all", "All"), ("photos", "Photos"), ("videos", "Videos"), ("documents"
 
 class App:
     def __init__(self, root, tk, ttk, filedialog, messagebox):
-        self.root, self.tk, self.ttk, self.fd, self.mb = root, tk, ttk, filedialog, messagebox
+        self.root, self.tk = root, tk
+        self.ttk = _TtkProxy(ttk)
+        self.fd, self.mb = _DialogProxy(filedialog), _DialogProxy(messagebox)
         root.title("Meetchi %s" % VERSION)
         try:
             self.icon = tk.PhotoImage(data=ICON_PNG)
@@ -4064,19 +4616,15 @@ class App:
         except Exception:
             self.icon = None
         self.s = max(1.0, root.winfo_fpixels("1i") / 96.0)
-        st = self.style = ttk.Style()
-        if not IS_WIN and sys.platform != "darwin" and "clam" in st.theme_names():
-            st.theme_use("clam")
-        st.configure("Title.TLabel", font=("TkDefaultFont", 17, "bold"), foreground=TEAL_DARK)
-        st.configure("H.TLabel", font=("TkDefaultFont", 13, "bold"), foreground=TEAL_DARK)
-        st.configure("Big.TLabel", font=("TkDefaultFont", 20, "bold"), foreground=TEAL_DARK)
-        st.configure("Muted.TLabel", foreground="#555555")
-        st.configure("Warn.TLabel", foreground=RED)
-        st.configure("Step.TLabel", foreground=GREY)
-        st.configure("StepOn.TLabel", foreground=TEAL, font=("TkDefaultFont", 10, "bold"))
-        st.configure("Big.TButton", padding=(self.px(16), self.px(7)))
-        st.configure("Teal.Horizontal.TProgressbar", background=TEAL, troughcolor="#e6e6e6")
-        st.configure("Treeview", rowheight=self.px(22))
+        import tkinter.font as tkfont
+        self.tkfont = tkfont
+        self.base_family = tkfont.nametofont("TkDefaultFont").actual("family")
+        self.settings = load_settings()
+        load_languages()
+        LANG["code"] = self.settings.get("lang", "en") if self.settings.get("lang", "en") in \
+            ["en"] + list(LANG["tables"]) else "en"
+        self.dark = {"dark": True, "light": False}.get(self.settings.get("theme"), os_prefers_dark())
+        self.style = ttk.Style()
         root.minsize(self.px(820), self.px(600))
 
         self.job = None
@@ -4093,38 +4641,173 @@ class App:
                           (None, "photos", "videos", "documents", "music", "archives", "email")}
         self.drives = []
         self.work = None
-        self.step = None
+        self.step = "source"
+        self.phase_text = ""
+        self.outer = None
         self.dest.trace_add("write", lambda *a: self.step == "options" and self.check_dest())
 
-        outer = ttk.Frame(root, padding=(self.px(16), self.px(12)))
+        self.build_shell()
+        root.update_idletasks()
+        w = max(self.px(980), root.winfo_reqwidth())
+        h = min(max(self.px(720), root.winfo_reqheight()), root.winfo_screenheight() - self.px(80))
+        root.geometry("%dx%d" % (min(w, root.winfo_screenwidth() - 40), h))
+        root.after(400, self.offer_resume)
+
+    def px(self, n):
+        return int(n * getattr(self, "s", 1.0))
+
+    def fam(self):
+        """Font family for the current language (a Tamil font for Tamil)."""
+        if LANG["code"] == "ta":
+            avail = set(self.tkfont.families())
+            for f in TAMIL_FONTS:
+                if f in avail:
+                    return f
+        return self.base_family
+
+    # ---------------------------------------------------------------- look and feel
+    def apply_theme(self):
+        p = self.pal = PALETTES["dark" if self.dark else "light"]
+        st, px, fam = self.style, self.px, self.fam()
+        for name in ("TkDefaultFont", "TkTextFont", "TkHeadingFont", "TkMenuFont", "TkCaptionFont"):
+            try:
+                self.tkfont.nametofont(name).configure(family=fam)
+            except Exception:
+                pass
+        st.theme_use("clam")
+        base = (fam, 10)
+        st.configure(".", background=p["bg"], foreground=p["fg"], fieldbackground=p["surface"],
+                     bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"], troughcolor=p["border"],
+                     focuscolor=p["accent"], selectbackground=p["select"], selectforeground=p["fg"],
+                     insertcolor=p["fg"], font=base)
+        st.configure("TFrame", background=p["bg"])
+        st.configure("TLabel", background=p["bg"], foreground=p["fg"])
+        st.configure("TButton", background=p["surface"], foreground=p["fg"], bordercolor=p["border"],
+                     lightcolor=p["surface"], darkcolor=p["surface"], padding=(px(12), px(5)), relief="solid",
+                     borderwidth=1)
+        st.map("TButton", background=[("disabled", p["bg"]), ("pressed", p["select"]), ("active", p["select"])],
+               foreground=[("disabled", p["step"])], bordercolor=[("focus", p["accent"])])
+        for name, pad in (("Accent.TButton", (px(18), px(8))), ("Big.TButton", (px(16), px(7)))):
+            accent = name.startswith("Accent")
+            st.configure(name, background=p["accent"] if accent else p["surface"],
+                         foreground=p["on_accent"] if accent else p["fg"],
+                         bordercolor=p["accent"] if accent else p["border"],
+                         lightcolor=p["accent"] if accent else p["surface"],
+                         darkcolor=p["accent"] if accent else p["surface"],
+                         padding=pad, font=(fam, 10, "bold"))
+            st.map(name, background=[("disabled", p["border"]), ("pressed", p["accent_hover"] if accent else p["select"]),
+                                     ("active", p["accent_hover"] if accent else p["select"])],
+                   foreground=[("disabled", p["muted"])],
+                   lightcolor=[("active", p["accent_hover"] if accent else p["select"])],
+                   darkcolor=[("active", p["accent_hover"] if accent else p["select"])])
+        for w in ("TCheckbutton", "TRadiobutton"):
+            st.configure(w, background=p["bg"], foreground=p["fg"], indicatorbackground=p["surface"],
+                         indicatorforeground=p["accent"], indicatormargin=(0, 0, px(6), 0), focuscolor=p["bg"])
+            st.map(w, background=[("active", p["bg"])], indicatorbackground=[("selected", p["surface"])],
+                   foreground=[("disabled", p["step"])])
+        st.configure("TEntry", fieldbackground=p["surface"], foreground=p["fg"], bordercolor=p["border"],
+                     lightcolor=p["surface"], darkcolor=p["surface"], insertcolor=p["fg"], padding=px(4))
+        st.map("TEntry", bordercolor=[("focus", p["accent"])])
+        st.configure("TCombobox", fieldbackground=p["surface"], background=p["surface"], foreground=p["fg"],
+                     arrowcolor=p["fg"], bordercolor=p["border"], lightcolor=p["surface"], darkcolor=p["surface"])
+        st.map("TCombobox", fieldbackground=[("readonly", p["surface"])], foreground=[("readonly", p["fg"])],
+               selectbackground=[("readonly", p["surface"])], selectforeground=[("readonly", p["fg"])])
+        self.root.option_add("*TCombobox*Listbox.background", p["surface"])
+        self.root.option_add("*TCombobox*Listbox.foreground", p["fg"])
+        self.root.option_add("*TCombobox*Listbox.selectBackground", p["select"])
+        self.root.option_add("*TCombobox*Listbox.selectForeground", p["fg"])
+        st.configure("Treeview", background=p["surface"], fieldbackground=p["surface"], foreground=p["fg"],
+                     bordercolor=p["border"], lightcolor=p["surface"], darkcolor=p["surface"], rowheight=px(24))
+        st.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["fg"])])
+        st.configure("Treeview.Heading", background=p["bg"], foreground=p["heading"], relief="flat",
+                     bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"], font=(fam, 10, "bold"),
+                     padding=(px(4), px(3)))
+        st.map("Treeview.Heading", background=[("active", p["select"])])
+        for o in ("Vertical", "Horizontal"):
+            st.configure("%s.TScrollbar" % o, background=p["surface"], troughcolor=p["bg"], bordercolor=p["bg"],
+                         arrowcolor=p["muted"], lightcolor=p["surface"], darkcolor=p["surface"])
+            st.map("%s.TScrollbar" % o, background=[("active", p["select"])])
+        st.configure("Teal.Horizontal.TProgressbar", background=p["accent"], troughcolor=p["border"],
+                     bordercolor=p["border"], lightcolor=p["accent"], darkcolor=p["accent"], thickness=px(14))
+        st.configure("TSeparator", background=p["border"])
+        st.configure("TPanedwindow", background=p["bg"])
+        st.configure("Sash", sashthickness=px(6), gripcount=0, background=p["bg"])
+        st.configure("Title.TLabel", font=(fam, 18, "bold"), foreground=p["heading"])
+        st.configure("H.TLabel", font=(fam, 13, "bold"), foreground=p["heading"])
+        st.configure("Big.TLabel", font=(fam, 21, "bold"), foreground=p["heading"])
+        st.configure("Muted.TLabel", foreground=p["muted"])
+        st.configure("Warn.TLabel", foreground=p["warn"])
+        st.configure("Good.TLabel", foreground=p["good"])
+        st.configure("Found.TLabel", foreground=p["amber"], font=(fam, 11, "bold"))
+        st.configure("Step.TLabel", foreground=p["step"])
+        st.configure("StepOn.TLabel", foreground=p["accent"], font=(fam, 10, "bold"))
+        self.root.configure(bg=p["bg"])
+        if IS_WIN:
+            try:                                     # dark title bar to match
+                import ctypes
+                hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+                val = ctypes.c_int(1 if self.dark else 0)
+                ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
+            except Exception:
+                pass
+
+    def text_widget(self, parent, **kw):
+        p = self.pal
+        return self.tk.Text(parent, bg=p["surface"], fg=p["fg"], insertbackground=p["fg"],
+                            highlightthickness=1, highlightbackground=p["border"], highlightcolor=p["accent"],
+                            relief="flat", **kw)
+
+    def build_shell(self):
+        self.apply_theme()
+        if self.outer is not None:
+            self.outer.destroy()
+        ttk = self.ttk
+        outer = self.outer = ttk.Frame(self.root, padding=(self.px(18), self.px(12)))
         outer.pack(fill="both", expand=True)
         head = ttk.Frame(outer)
         head.pack(fill="x")
         if self.icon:
-            ttk.Label(head, image=self.icon).pack(side="left", padx=(0, self.px(10)))
+            ttk.Label(head, image=self.icon).pack(side="left", padx=(0, self.px(12)))
         ht = ttk.Frame(head)
         ht.pack(side="left")
         ttk.Label(ht, text="Meetchi", style="Title.TLabel").pack(anchor="w")
         ttk.Label(ht, text="Recover files from hard drives, SSDs, USB sticks, memory cards and iPhone backups",
                   style="Muted.TLabel").pack(anchor="w")
+        tools = ttk.Frame(head)
+        tools.pack(side="right", anchor="n")
+        names = [("en", "English")] + [(c, t.get("_name", c)) for c, t in sorted(LANG["tables"].items())]
+        self.lang_codes = {n: c for c, n in names}
+        self.lang_var = self.tk.StringVar(value=dict(names).get(LANG["code"], "English"))
+        cb = ttk.Combobox(tools, textvariable=self.lang_var, values=[n for _, n in names], state="readonly",
+                          width=10)
+        cb.pack(side="right")
+        cb.bind("<<ComboboxSelected>>", self.on_language)
+        ttk.Label(tools, text="Language").pack(side="right", padx=(self.px(12), self.px(4)))
+        ttk.Button(tools, text="☀  Light" if self.dark else "☾  Dark", command=self.toggle_theme).pack(side="right")
         self.stepbar = ttk.Frame(outer)
-        self.stepbar.pack(fill="x", pady=(self.px(10), self.px(6)))
+        self.stepbar.pack(fill="x", pady=(self.px(12), self.px(6)))
         ttk.Separator(outer).pack(fill="x")
         self.body = ttk.Frame(outer)
         self.body.pack(fill="both", expand=True, pady=(self.px(10), 0))
         ttk.Separator(outer).pack(fill="x", pady=(self.px(8), 0))
         self.nav = ttk.Frame(outer)
         self.nav.pack(fill="x", pady=(self.px(8), 0))
+        self.show(self.step)
 
-        self.show("source")
-        root.update_idletasks()
-        w = max(self.px(960), root.winfo_reqwidth())
-        h = min(max(self.px(700), root.winfo_reqheight()), root.winfo_screenheight() - self.px(80))
-        root.geometry("%dx%d" % (min(w, root.winfo_screenwidth() - 40), h))
-        root.after(400, self.offer_resume)
+    def toggle_theme(self):
+        self.dark = not self.dark
+        self.settings["theme"] = "dark" if self.dark else "light"
+        save_settings(self.settings)
+        self.build_shell()
 
-    def px(self, n):
-        return int(n * getattr(self, "s", 1.0))
+    def on_language(self, _e=None):
+        LANG["code"] = self.lang_codes.get(self.lang_var.get(), "en")
+        self.settings["lang"] = LANG["code"]
+        save_settings(self.settings)
+        self.build_shell()
+        if LANG["code"] == "ta" and not IS_WIN and sys.platform != "darwin":
+            self.mb.showinfo("Meetchi", "Tamil letters may not display correctly on Linux (a limit of the Tk "
+                             "toolkit). Windows and Mac show them properly.", parent=self.root)
 
     # ---------------------------------------------------------------- layout helpers
     def clear(self, frame):
@@ -4149,7 +4832,7 @@ class App:
         if back:
             self.ttk.Button(self.nav, text="\u2039  Back", command=back).pack(side="left")
         if next_text:
-            self.next_btn = self.ttk.Button(self.nav, text=next_text, style="Big.TButton", command=next_cmd,
+            self.next_btn = self.ttk.Button(self.nav, text=next_text, style="Accent.TButton", command=next_cmd,
                                             state=next_state)
             self.next_btn.pack(side="right")
 
@@ -4160,6 +4843,11 @@ class App:
             self.log.see("end")
             self.log.configure(state="disabled")
         self.log_text = getattr(self, "log_text", "") + text + "\n"
+
+    def set_phase(self, text):
+        self.phase_text = text
+        if getattr(self, "phase", None) is not None and self.phase.winfo_exists():
+            self.phase.configure(text=text)
 
     # ---------------------------------------------------------------- step 1: drive
     def build_source(self):
@@ -4179,8 +4867,8 @@ class App:
                             ("kind", "Type", 110, False), ("health", "Health", 90, False)):
             self.dtree.heading(c, text=t, anchor="w")
             self.dtree.column(c, width=self.px(w), stretch=st, anchor="w")
-        self.dtree.tag_configure("system", foreground=GREY)
-        self.dtree.tag_configure("bad", foreground=RED)
+        self.dtree.tag_configure("system", foreground=self.pal["muted"])
+        self.dtree.tag_configure("bad", foreground=self.pal["warn"])
         sb = ttk.Scrollbar(tf, command=self.dtree.yview)
         self.dtree.configure(yscrollcommand=sb.set)
         self.dtree.pack(side="left", fill="both", expand=True)
@@ -4196,13 +4884,17 @@ class App:
         if IS_WIN:
             ttk.Button(row, text="Drive letter\u2026", command=self.pick_letter).pack(side="left",
                                                                                    padx=self.px(4))
+        self.health_btn = ttk.Button(row, text="Check drive health", command=self.check_health,
+                                     state="normal" if self.source_kind == "disk" and self.source and
+                                     is_device(self.source) else "disabled")
+        self.health_btn.pack(side="right")
         self.src_info = ttk.Label(b, text="", wraplength=self.px(880))
         self.src_info.pack(anchor="w", pady=(self.px(4), 0))
         self.nav_buttons(next_text="Next  \u203a", next_cmd=lambda: self.show("options"),
                          next_state="normal" if self.source else "disabled")
         self.refresh_drives()
         if self.source:
-            self.src_info.configure(text="Selected: " + self.source_desc)
+            self.src_info.configure(text="Selected: %s" % self.source_desc)
 
     def refresh_drives(self):
         self.dtree.delete(*self.dtree.get_children())
@@ -4214,8 +4906,8 @@ class App:
             vols = ", ".join(("%s %s" % ((v["letter"] + ":") if len(v["letter"]) == 1 else v["letter"],
                                          v["label"] or v["fs"])).strip() for v in d["volumes"][:4])
             if not vols:
-                vols = "nothing this computer can read"
-            name = d["name"] + ("   [your system drive]" if d["system"] else "")
+                vols = tr("nothing this computer can read")
+            name = d["name"] + (("   " + tr("[your system drive]")) if d["system"] else "")
             health = d["health"] or "\u2014"
             dot = "\u25cf " if d["health"] else ""
             tags = ("system",) if d["system"] else ()
@@ -4229,8 +4921,10 @@ class App:
 
     def set_source(self, path, kind, desc, size=0):
         self.source, self.source_kind, self.source_desc, self.source_size = path, kind, desc, size
-        self.src_info.configure(text="Selected: " + desc)
+        self.src_info.configure(text="Selected: %s" % desc)
         self.next_btn.configure(state="normal")
+        if getattr(self, "health_btn", None) is not None:
+            self.health_btn.configure(state="normal" if kind == "disk" and is_device(path) else "disabled")
 
     def on_drive(self, _e=None):
         sel = self.dtree.selection()
@@ -4249,20 +4943,74 @@ class App:
         if d["health"] and d["health"].lower() not in ("healthy", "verified", "ok"):
             notes.append("Windows reports this drive's health as '%s'. Choose 'It's slow, noisy or shows errors' "
                          "on the next page." % d["health"])
-        self.src_info.configure(text="Selected: %s\n%s" % (desc, "\n".join(notes)))
+        self.src_info.configure(text="\n".join(["Selected: %s" % desc] + notes))
+
+    def check_health(self):
+        if not self.source or not is_device(self.source):
+            self.mb.showinfo("Meetchi", "Select a drive in the list first.", parent=self.root)
+            return
+        p = self.pal
+        w = self.health_win = self.tk.Toplevel(self.root, bg=p["bg"])
+        w.title(tr("Drive health"))
+        w.transient(self.root)
+        f = self.ttk.Frame(w, padding=self.px(16))
+        f.pack(fill="both", expand=True)
+        self.ttk.Label(f, text="Checking the drive's health\u2026", style="H.TLabel").pack(anchor="w")
+        bar = self.ttk.Progressbar(f, mode="indeterminate", style="Teal.Horizontal.TProgressbar", length=self.px(360))
+        bar.pack(fill="x", pady=self.px(10))
+        bar.start(12)
+        self.health_job = Job(["health", self.source], True,
+                              lambda code: self.root.after(0, self.health_done, code))
+
+    def health_done(self, code):
+        job, w = self.health_job, self.health_win
+        st = (job.read_status() or {}).get("health") if job else None
+        for c in w.winfo_children():
+            c.destroy()
+        p = self.pal
+        f = self.ttk.Frame(w, padding=self.px(18))
+        f.pack(fill="both", expand=True)
+        if not st:
+            v, items, model = "unknown", [("info", "Administrator permission is needed to read this drive.")], ""
+        else:
+            v, items, model = st["verdict"], st["items"], st.get("model", "")
+        title = {"good": "Looks healthy", "warning": "Some warning signs", "failing": "This drive is failing"}.get(
+            v, "Health unknown")
+        colour = {"good": p["good"], "warning": p["amber"], "failing": p["warn"]}.get(v, p["muted"])
+        row = self.ttk.Frame(f)
+        row.pack(anchor="w")
+        dot = self.tk.Canvas(row, width=self.px(18), height=self.px(18), bg=p["bg"], highlightthickness=0)
+        dot.create_oval(2, 2, self.px(16), self.px(16), fill=colour, outline=colour)
+        dot.pack(side="left", padx=(0, self.px(8)))
+        self.ttk.Label(row, text=title, style="H.TLabel").pack(side="left")
+        if model:
+            self.ttk.Label(f, text=model, style="Muted.TLabel").pack(anchor="w", pady=(self.px(2), 0))
+        for kind, text in items:
+            st_name = {"failing": "Warn.TLabel", "warning": "TLabel", "good": "Good.TLabel"}.get(kind, "Muted.TLabel")
+            self.ttk.Label(f, text="\u2022  " + tr(text), style=st_name, wraplength=self.px(460)).pack(
+                anchor="w", pady=(self.px(6), 0))
+        if v == "failing":
+            self.behaviour.set("failing")
+            self.ttk.Label(f, text="Copy the drive first. Meetchi has chosen 'It's slow, freezes, makes noises or "
+                           "shows read errors' for you on the next page.", style="Warn.TLabel",
+                           wraplength=self.px(460)).pack(anchor="w", pady=(self.px(12), 0))
+        self.ttk.Button(f, text="Close", command=w.destroy, style="Accent.TButton").pack(anchor="e",
+                                                                                     pady=(self.px(14), 0))
 
     def pick_ios(self):
         roots = ios_backup_roots()
         found = find_ios_backups()
         if found:
-            msg = "Backups found on this computer:\n" + "\n".join(found[:5]) + "\n\nChoose one of these folders, "
+            msg = tr("Backups found on this computer:") + "\n" + "\n".join(found[:5]) + "\n\n" + tr(
+                "Choose one of these, or another backup folder. It can also be a backup you recovered from "
+                "another drive.")
         else:
-            msg = "Choose "
-        self.mb.showinfo("Meetchi", msg + "the backup folder, or the Backup folder that holds several. It can "
-                         "also be a backup you recovered from another drive."
-                         + ("\n\nOn a Mac, give Meetchi Full Disk Access in System Settings > Privacy & "
-                            "Security if the folder appears empty." if sys.platform == "darwin" else ""),
-                         parent=self.root)
+            msg = tr("Choose the iPhone or iPad backup folder, or the Backup folder that holds several. It can also "
+                     "be a backup you recovered from another drive.")
+        if sys.platform == "darwin":
+            msg += "\n\n" + tr("On a Mac, give Meetchi Full Disk Access in System Settings > Privacy & Security if "
+                                "the folder appears empty.")
+        self.mb.showinfo("Meetchi", msg, parent=self.root)
         p = self.fd.askdirectory(title="iPhone or iPad backup folder", initialdir=roots[0] if roots else None)
         if not p:
             return
@@ -4271,19 +5019,19 @@ class App:
                                 "file called Manifest.plist.", parent=self.root)
             return
         self.dtree.selection_remove(*self.dtree.selection())
-        self.set_source(p, "ios", "iPhone/iPad backup in " + p)
+        self.set_source(p, "ios", "iPhone/iPad backup in %s" % p)
 
     def pick_image_source(self):
         p = self.fd.askopenfilename(title="Choose a disk image file")
         if p:
             self.dtree.selection_remove(*self.dtree.selection())
-            self.set_source(p, "image", "Disk image " + p, os.path.getsize(p))
+            self.set_source(p, "image", "Disk image %s" % p, os.path.getsize(p))
 
     def pick_letter(self):
         from tkinter import simpledialog
         letter = simpledialog.askstring(
-            "Meetchi", "Drive letter to recover from (for example E).\n\n"
-                       "Use this for a BitLocker drive after unlocking it in Windows.", parent=self.root)
+            "Meetchi", tr("Drive letter to recover from (for example E).") + "\n\n" +
+            tr("Use this for a BitLocker drive after unlocking it in Windows."), parent=self.root)
         if letter and letter.strip()[:1].isalpha():
             self.dtree.selection_remove(*self.dtree.selection())
             L = letter.strip()[0].upper()
@@ -4293,7 +5041,7 @@ class App:
     def build_options(self):
         ttk = self.ttk
         b = self.body
-        ttk.Label(b, text="Recovering from: " + self.source_desc, style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(b, text="Recovering from: %s" % self.source_desc, style="Muted.TLabel").pack(anchor="w")
         ttk.Label(b, text="Where should recovered files be saved?", style="H.TLabel").pack(anchor="w",
                                                                                           pady=(self.px(8), 2))
         r = ttk.Frame(b)
@@ -4463,21 +5211,23 @@ class App:
         self.next_step()
 
     def build_run(self):
-        ttk, tk = self.ttk, self.tk
+        ttk = self.ttk
         b = self.body
-        self.phase = ttk.Label(b, text="Starting\u2026", style="H.TLabel")
+        self.phase = ttk.Label(b, text=self.phase_text or "Starting\u2026", style="H.TLabel")
         self.phase.pack(anchor="w")
         self.bar = ttk.Progressbar(b, maximum=100, style="Teal.Horizontal.TProgressbar")
         self.bar.pack(fill="x", pady=self.px(8))
         self.detail = ttk.Label(b, text="")
         self.detail.pack(anchor="w")
+        self.found_lbl = ttk.Label(b, text="", style="Found.TLabel")
+        self.found_lbl.pack(anchor="w", pady=(self.px(6), 0))
         ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
             "You can leave this running. Meetchi keeps the computer awake and lets you know when it's done. "
             "If you stop it, it carries on from the same place next time.")).pack(anchor="w", pady=(self.px(6), 0))
         self.log_btn = ttk.Button(b, text="\u25b8  Show details", command=self.toggle_log)
         self.log_btn.pack(anchor="w", pady=(self.px(10), 0))
         self.log_frame = ttk.Frame(b)
-        self.log = tk.Text(self.log_frame, height=10, wrap="word", state="disabled", font=("TkFixedFont", 9))
+        self.log = self.text_widget(self.log_frame, height=10, wrap="word", state="disabled", font=("TkFixedFont", 9))
         sb = ttk.Scrollbar(self.log_frame, command=self.log.yview)
         self.log.configure(yscrollcommand=sb.set)
         self.log.pack(side="left", fill="both", expand=True)
@@ -4506,7 +5256,7 @@ class App:
         self.current = (title, args, admin)
         if self.step != "run":
             self.show("run")
-        self.phase.configure(text=title + "\u2026")
+        self.set_phase(title + "\u2026")
         self.bar.configure(value=0)
         self.detail.configure(text="")
         self.say("\n== %s ==" % title)
@@ -4528,6 +5278,11 @@ class App:
             self.detail.configure(text="%.1f%%    %s of %s    %s/s    about %s left    %s" % (
                 st["pct"], human(st["done"]), human(st["total"]), human(st["rate"]), eta,
                 st.get("extra", "")[:60]))
+        if st and st.get("found") and self.step == "run":
+            names = dict(CATS)
+            parts = ["%s %s" % ("{:,}".format(n), tr(names.get(c, c.title())).lower())
+                     for c, n in sorted(st["found"].items(), key=lambda kv: -kv[1]) if n]
+            self.found_lbl.configure(text=tr("Found so far:") + "  " + "   \u00b7   ".join(parts))
         self.root.after(400, self.poll)
 
     def job_done(self, code):
@@ -4543,7 +5298,7 @@ class App:
             self.next_step()
             return
         if code == 2:
-            self.phase.configure(text="Stopped. Press Continue to carry on where it left off.")
+            self.set_phase("Stopped. Press Continue to carry on where it left off.")
             self.stop_btn.configure(text="Continue", command=self.resume_current)
             return
         if code == 3 and any(k in self.log_text[-4000:] for k in ("BitLocker encrypted", "LUKS encrypted")):
@@ -4571,22 +5326,22 @@ class App:
                 self.show("options")
             return
         if code in (4, 126, 127):
-            self.phase.configure(text="Administrator permission is needed to read this drive.")
+            self.set_phase("Administrator permission is needed to read this drive.")
             self.stop_btn.configure(text="Try again", command=self.resume_current)
             return
         if code:
-            self.phase.configure(text="Something went wrong (code %s). Open 'Show details' to see why." % code)
+            self.set_phase("Something went wrong (code %s). Open 'Show details' to see why." % code)
             self.stop_btn.configure(text="Try again", command=self.resume_current)
             return
         self.bar.configure(value=100)
         if "--list-only" in args:
             self.rows = read_reports(dest)
-            notify(self.root, "Meetchi", "Scan finished: %d files found" % len(self.rows))
+            notify(self.root, "Meetchi", tr("Scan finished: %d files found" % len(self.rows)))
             self.save_session(stage="results")
             self.show("results")
         else:
             self.clear_session()
-            notify(self.root, "Meetchi", "Recovery finished")
+            notify(self.root, "Meetchi", tr("Recovery finished"))
             self.show("finish")
 
     def resume_current(self):
@@ -4600,7 +5355,7 @@ class App:
     def stop(self):
         if self.job:
             self.job.stop()
-            self.phase.configure(text="Stopping\u2026")
+            self.set_phase("Stopping\u2026")
 
     # ---------------------------------------------------------------- remembering an unfinished job
     def session_file(self):
@@ -4637,9 +5392,10 @@ class App:
         if not data.get("dest"):
             return
         what = "choose files from the scan" if data.get("stage") == "results" else "carry on"
-        if not self.mb.askyesno("Meetchi", "You have an unfinished recovery from %s:\n\n%s\nsaving to %s\n\n"
-                                "Do you want to %s?" % (data.get("time", "earlier"), data.get("desc", ""),
-                                                        data["dest"], what), parent=self.root):
+        msg = "\n".join([tr("You have an unfinished recovery from %s:" % data.get("time", "earlier")), "",
+                         tr(data.get("desc", "")), tr("saving to %s" % data["dest"]), "",
+                         tr("Do you want to %s?" % tr(what))])
+        if not self.mb.askyesno("Meetchi", msg, parent=self.root):
             self.clear_session()
             return
         self.source, self.source_kind = data["source"], data.get("kind", "disk")
@@ -4728,7 +5484,7 @@ class App:
                             ("folder", "Folder", 160, True)):
             self.flist.heading(c, text=t, anchor="w", command=lambda c=c: self.sort_by(c))
             self.flist.column(c, width=self.px(w), stretch=st, anchor="e" if c == "size" else "w")
-        self.flist.tag_configure("bad", foreground=RED)
+        self.flist.tag_configure("bad", foreground=self.pal["warn"])
         msb = ttk.Scrollbar(mf, command=self.flist.yview)
         self.flist.configure(yscrollcommand=msb.set)
         self.flist.pack(side="left", fill="both", expand=True)
@@ -4744,7 +5500,7 @@ class App:
         self.pv_name.pack(anchor="w", pady=(self.px(4), 0))
         self.pv_img = ttk.Label(pf)
         self.pv_img.pack(anchor="w", pady=self.px(6))
-        self.pv_text = tk.Text(pf, height=8, width=28, wrap="word", font=("TkFixedFont", 8), state="disabled")
+        self.pv_text = self.text_widget(pf, height=8, width=28, wrap="word", font=("TkFixedFont", 8), state="disabled")
         pb = ttk.Frame(pf)
         pb.pack(side="bottom", fill="x")
         self.pv_btn = ttk.Button(pb, text="Preview", command=self.preview, state="disabled")
@@ -4820,10 +5576,10 @@ class App:
             iid = str(n)
             self.flist.insert("", "end", iid=iid, values=(
                 "\u2611" if i["key"] in self.checked else "\u2610", i["name"], human(i["size"]), i["mod"],
-                i["cond"], i["folder"]), tags=() if i["cond"] == "good" else ("bad",))
+                tr(i["cond"]), i["folder"]), tags=() if i["cond"] == "good" else ("bad",))
             self.row_item[iid] = i
         more = len(items) - len(self.shown)
-        self.count(" (showing first 20,000; use search or folders to narrow)" if more > 0 else "")
+        self.count(" " + tr("(showing first 20,000; use search or folders to narrow)") if more > 0 else "")
 
     def sort_by(self, col):
         self.sort_rev = (not self.sort_rev) if self.sort_col == col else False
@@ -4879,7 +5635,7 @@ class App:
             return
         self.pv_item = i
         self.pv_file = None
-        self.pv_name.configure(text="%s\n%s\n%s\n%s" % (i["name"], human(i["size"]), i["mod"] or "", i["cond"]))
+        self.pv_name.configure(text="%s\n%s\n%s\n%s" % (i["name"], human(i["size"]), i["mod"] or "", tr(i["cond"])))
         self.pv_img.configure(image="")
         self.pv_text.pack_forget()
         self.pv_btn.configure(state="normal" if not self.job else "disabled")
@@ -4908,7 +5664,7 @@ class App:
                 if not n.endswith(".csv"):
                     found = os.path.join(r, n)
         if code or not found:
-            self.pv_name.configure(text=item["name"] + "\n\nCouldn't load a preview of this file.")
+            self.pv_name.configure(text=item["name"] + "\n\n" + tr("Couldn't load a preview of this file."))
             return
         self.pv_file = found
         self.open_btn.configure(state="normal")
@@ -4941,8 +5697,8 @@ class App:
             self.pv_text.pack(anchor="w", fill="both", expand=True)
             shown = True
         if not shown:
-            self.pv_name.configure(text=self.pv_name.cget("text") + "\n\nNo preview for this type here. Click "
-                                   "Open to view it in its usual app.")
+            self.pv_name.configure(text=self.pv_name.cget("text") + "\n\n" +
+                                   tr("No preview for this type here. Click Open to view it in its usual app."))
 
     def open_preview(self):
         if getattr(self, "pv_file", None):
@@ -4984,7 +5740,7 @@ class App:
         s = summarise(dest)
         ttk.Label(b, text="Recovered %d files (%s)" % (s["files"], human(s["bytes"])), style="Big.TLabel").pack(
             anchor="w")
-        ttk.Label(b, text="Saved in " + dest, style="Muted.TLabel").pack(anchor="w", pady=(2, self.px(10)))
+        ttk.Label(b, text="Saved in %s" % dest, style="Muted.TLabel").pack(anchor="w", pady=(2, self.px(10)))
         grid = ttk.Frame(b)
         grid.pack(anchor="w")
         names = dict(CATS)
@@ -5004,19 +5760,19 @@ class App:
             ttk.Button(row, text="Show them", command=lambda: self.show_damaged(s["damaged"])).pack(
                 side="left", padx=self.px(8))
         else:
-            ttk.Label(b, text="All recovered files look complete.", foreground=GREEN).pack(
+            ttk.Label(b, text="All recovered files look complete.", style="Good.TLabel").pack(
                 anchor="w", pady=(self.px(12), 0))
         btns = ttk.Frame(b)
         btns.pack(anchor="w", pady=(self.px(20), 0))
-        ttk.Button(btns, text="Open the folder", style="Big.TButton",
+        ttk.Button(btns, text="Open the folder", style="Accent.TButton",
                    command=lambda: open_in_file_manager(dest)).pack(side="left")
         ttk.Button(btns, text="Recover from another drive", command=self.restart).pack(side="left",
                                                                                       padx=self.px(8))
 
     def show_damaged(self, damaged):
-        w = self.tk.Toplevel(self.root)
-        w.title("Files that may be damaged")
-        t = self.tk.Text(w, width=100, height=25, wrap="none")
+        w = self.tk.Toplevel(self.root, bg=self.pal["bg"])
+        w.title(tr("Files that may be damaged"))
+        t = self.text_widget(w, width=100, height=25, wrap="none")
         t.pack(fill="both", expand=True)
         for path, cond in damaged:
             t.insert("end", "%s    (%s)\n" % (path, cond))
@@ -5106,6 +5862,10 @@ def main():
     p.add_argument("--block-kib", type=int, default=1024, help="read size in KiB for the first pass (default 1024)")
     p.set_defaults(fn=cmd_image)
 
+    p = sp.add_parser("health", help="check a drive's health (SMART) and explain it")
+    p.add_argument("device")
+    p.set_defaults(fn=cmd_health)
+
     p = sp.add_parser("scan", help="show partitions and file systems")
     p.add_argument("image")
     p.add_argument("--map")
@@ -5155,6 +5915,10 @@ def main():
     p.add_argument("--end", type=int, default=0)
     p.set_defaults(fn=cmd_carve)
 
+    p = sp.add_parser("lang-template", help="write a translation template for adding a new language")
+    p.add_argument("out", help="JSON file to write, e.g. es.json")
+    p.set_defaults(fn=cmd_lang_template)
+
     p = sp.add_parser("gui", help="open the graphical interface")
     p.set_defaults(fn=lambda a: run_gui())
 
@@ -5194,7 +5958,7 @@ def main():
                 pass
     if RUN["stopped"]:
         code = 2
-    write_status(finished=True, code=code)
+    write_status(finished=True, code=code, found=RUN["found"], **RUN["result"])
     sys.exit(code)
 
 
