@@ -10,6 +10,8 @@ for rep in glob.glob(os.path.join(out, "Volume*_report.csv")):
         if not r["Saved as"] or r["Saved as"].startswith("FAILED"):
             continue
         parts = nf(r["Path"]).split("/")
+        if parts[0] not in ("Existing", "Deleted", "Snapshots", "Found"):
+            parts = ["Existing"] + parts          # ext4 reports have no Existing/ prefix
         h = hashlib.sha256(open(os.path.join(out, vol, r["Saved as"]), "rb").read()).hexdigest()
         got[(parts[0], "/".join(parts[1:]))] = h
 res = []

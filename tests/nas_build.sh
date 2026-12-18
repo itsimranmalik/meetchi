@@ -14,11 +14,11 @@ test_it() {   # name manifest [disks...]
 }
 
 # 1. Synology style SHR: 3 disks, system RAID1 (0.90), data RAID5 (1.2) + LVM + Btrfs with shared folders
-for i in 1 2 3; do d[$i]=$(disk shr$i 260M); sgdisk -q -n1:2048:+40M -t1:fd00 -n2:0:+20M -t2:fd00 -n3:0:0 -t3:fd00 ${d[$i]}; partprobe ${d[$i]}; done
-sleep 1
+for i in 1 2 3; do truncate -s 260M $W/shr$i.img; sgdisk -q -n1:2048:+40M -t1:fd00 -n2:0:+20M -t2:fd00 -n3:0:0 -t3:fd00 $W/shr$i.img; d[$i]=$(losetup -fP --show $W/shr$i.img); done
+udevadm settle; sleep 1; ls -la /dev/loop*p*
 mdadm --create /dev/md10 --run --metadata=0.90 --level=1 --raid-devices=3 ${d[1]}p1 ${d[2]}p1 ${d[3]}p1
 mkfs.ext4 -q /dev/md10
-mdadm --create /dev/md12 --run --metadata=1.2 --level=5 --raid-devices=3 --chunk=64 --name=DiskStation:2 ${d[1]}p3 ${d[2]}p3 ${d[3]}p3
+mdadm --create /dev/md12 --run --metadata=1.2 --level=5 --raid-devices=3 --chunk=64 --homehost=DiskStation --name=2 ${d[1]}p3 ${d[2]}p3 ${d[3]}p3
 mdadm --wait /dev/md12
 pvcreate -q /dev/md12 && vgcreate -q vg1000 /dev/md12 && lvcreate -q -y -n lv -l 100%FREE vg1000
 mkfs.btrfs -q /dev/vg1000/lv && mount /dev/vg1000/lv /mnt/v
@@ -36,7 +36,7 @@ done_with
 test_it raid1-one-disk $O/r1.json $W/r1a.img
 
 # 3. RAID 0, XFS, many files
-a=$(disk r0a 150M); b=$(disk r0b 150M)
+a=$(disk r0a 200M); b=$(disk r0b 200M)
 mdadm --create /dev/md14 --run --level=0 --chunk=64 --raid-devices=2 $a $b
 mkfs.xfs -q -f /dev/md14 && mount /dev/md14 /mnt/v && python3 tests/nas_populate.py /mnt/v $O/r0.json many
 done_with
