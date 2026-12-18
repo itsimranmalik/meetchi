@@ -1,0 +1,26 @@
+﻿{
+    "Aes128":  {
+                   "status":  "FullyEncrypted",
+                   "recovery":  "114246-314094-638539-211871-401632-356565-665720-404129",
+                   "password":  "Meetchi-test-1",
+                   "method":  "Aes128"
+               },
+    "Aes256":  {
+                   "status":  "FullyEncrypted",
+                   "recovery":  "281996-120373-686015-502931-683650-521620-681241-711656",
+                   "password":  "Meetchi-test-1",
+                   "method":  "Aes256"
+               },
+    "XtsAes128":  {
+                      "status":  "FullyEncrypted",
+                      "recovery":  "083061-077704-498949-475530-557557-422675-618266-298353",
+                      "password":  "Meetchi-test-1",
+                      "method":  "XtsAes128"
+                  },
+    "XtsAes256":  {
+                      "status":  "FullyEncrypted",
+                      "recovery":  "064515-171402-443443-053801-478819-487047-380226-720830",
+                      "password":  "Meetchi-test-1",
+                      "method":  "XtsAes256"
+                  }
+}
