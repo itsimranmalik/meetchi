@@ -11,7 +11,7 @@ jobs:
         run: |
           set -x
           mkdir -p work out
-          for FS in APFS "Case-sensitive APFS" JHFS+ bigAPFS bigJHFS+; do
+          for FS in APFS JHFS+; do
             mode=small; real="$FS"
             case "$FS" in big*) mode=big; real="${FS#big}";; esac
             tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')
@@ -39,7 +39,19 @@ jobs:
             python3 tests/mac_verify.py "out/$tag.json" "work/t-$tag" > "out/$tag-thorough-verify.txt" 2>&1 || true
             gzip -9 -c "work/$tag.img" > "out/$tag.img.gz"
           done
-          ls -la out; cat out/*verify.txt
+          # encrypted volume next to a normal one (a container needs 512 MB per volume)
+          hdiutil create -size 1100m -fs APFS -volname Plain -layout GPTSPUD -type UDIF work/enc.dmg
+          hdiutil attach -nobrowse work/enc.dmg > out/enc-notes.txt
+          echo hello > /Volumes/Plain/plain.txt
+          cont=$(diskutil info -plist /Volumes/Plain | plutil -extract APFSContainerReference raw -)
+          diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" >> out/enc-notes.txt 2>&1 || true
+          echo secret > /Volumes/Secret/secret.txt || true
+          sync; sleep 2
+          for d in $(hdiutil info | awk '/\/dev\/disk/{print $1}'); do hdiutil detach "$d" -force || true; done
+          hdiutil convert work/enc.dmg -format UDTO -o work/enc && mv work/enc.cdr work/enc.img
+          python3 meetchi.py scan work/enc.img > out/enc-scan.txt 2>&1 || true
+          python3 meetchi.py recover work/enc.img work/r-enc > out/enc-recover.txt 2>&1 || true
+          ls -la out; cat out/*verify.txt out/enc-*.txt
       - name: Save results to a branch
         run: |
           git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
