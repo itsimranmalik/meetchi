@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.9
+
+* **NAS drives:** Synology, UGREEN, QNAP, Netgear ReadyNAS and Linux servers.
+  * **Several disks at once:** select all of a NAS's drives together in the window (hold Ctrl or Cmd), or choose several disk images. From a terminal, add each extra disk with `--also`.
+  * **RAID:** Meetchi rebuilds Linux software RAID arrays itself: RAID 0, 1, 5, 6, 10 and linear, with metadata 0.90, 1.0, 1.1 or 1.2. One missing disk is fine for RAID 1, 5, 6 and 10. For RAID 5 and 6, the missing disk's data is rebuilt from parity. A single disk from a RAID 1 or a one-disk NAS works on its own.
+  * **LVM:** linear and striped volumes, including Synology Hybrid RAID (SHR), which combines RAID and LVM. The small RAID 1 holding the NAS's own operating system is skipped.
+* **Btrfs** (Synology and UGREEN's default): names, folders and dates.
+  * Each shared folder (subvolume) is recovered in its own place. Files that exist only in snapshots go into a `Snapshots` folder.
+  * Deleted files are found in the older copies of the index that Btrfs keeps, with a warning when their space has been reused. The "read every block" option finds more.
+  * zlib, LZO and Zstandard compressed files are decompressed. Btrfs's own RAID 1 works from one disk.
+* **XFS:** names, folders and dates, for both the current format and the older one. XFS keeps no record of deleted files, so those need the deep scan.
+* **Tests:** a GitHub workflow builds NAS disks with the real Linux tools (mdadm, LVM, Btrfs, XFS) and checks every file byte for byte. The disks include:
+  * a three-disk Synology-style SHR with shared folders, a snapshot, compression and deleted files, recovered both whole and with a disk missing
+  * RAID 1 from one disk, RAID 0 with XFS and 2,600 files, RAID 10 and RAID 6 each with a disk missing, striped LVM, Btrfs RAID 1 from one disk, and md linear
+
 ## 1.8
 
 * **Mac drives (APFS):** existing files come back with their names, folders and dates. This covers macOS 10.13 and later, external Mac drives and Time Machine disks from macOS 11 on.

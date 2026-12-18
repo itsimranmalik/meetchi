@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.8"
+VERSION = "1.9"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -599,6 +599,9 @@ GPT_TYPES = {"EBD0A0A2-B9E5-4433-87C0-68B6B72699C7": "Basic data",
              "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC": "Windows recovery",
              "C12A7328-F81F-11D2-BA4B-00A0C93EC93B": "EFI system",
              "0FC63DAF-8483-4772-8E79-3D69D8477DE4": "Linux",
+             "A19D880F-05FC-4D3B-A006-743F0F84911E": "Linux RAID",
+             "E6D6D379-F507-44C2-A23C-238F2A3DF928": "Linux LVM",
+             "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F": "Linux swap",
              "48465300-0000-11AA-AA11-00306543ECAC": "Mac HFS+",
              "7C3457EF-0000-11AA-AA11-00306543ECAC": "Mac APFS"}
 
@@ -799,7 +802,7 @@ def cmd_scan(a):
                 a.image, v["start"], v["boot"]))
         if not vols:
             print("No NTFS volumes found. Use 'carve' to pull files out by signature.")
-    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS")) for p in parts):
+    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS", "Btrfs", "XFS")) for p in parts):
         print("\nNo readable volume. Try 'scan --deep', or 'carve'.")
 
 
@@ -4048,6 +4051,8 @@ class Btrfs:
             if typ == 132 and len(d) >= 239 and (oid == 5 or 256 <= oid < (1 << 64) - 256):
                 r = out.setdefault(oid, {})
                 r.update(bytenr=u64(d, 176), flags=u64(d, 208), gen=u64(d, 160))
+                if len(d) >= 279:
+                    r.update(uuid=d[247:263], parent_uuid=d[263:279])
             elif typ == 144 and len(d) >= 18:
                 nl = u16(d, 16)
                 r = out.setdefault(oid, {})
@@ -4241,7 +4246,12 @@ def recover_btrfs(src, start, outdir, vi, a, exts, size=None, extra=()):
         t = live[tid]
         is_snap = tid in snapshots
         base = subvol_path(tid)
-        dirs = btrfs_dirs([t] + older.get(tid, []) + ([deep[tid]] if tid in deep else []))
+        origin = None
+        if is_snap:                     # a snapshot shares most records with the folder it was taken of
+            pu = roots[tid].get("parent_uuid")
+            origin = next((x for x, r in roots.items() if pu and r.get("uuid") == pu and x in live), None)
+        dirs = btrfs_dirs([t] + older.get(tid, []) + ([deep[tid]] if tid in deep else []) +
+                          ([live[origin]] if origin is not None else []))
         sources = [(t, False)] + [(ot, True) for ot in older.get(tid, [])] + ([(deep[tid], True)] if tid in deep else [])
         done_inos = set()
         for tbl, is_old in sources:
@@ -4252,7 +4262,8 @@ def recover_btrfs(src, start, outdir, vi, a, exts, size=None, extra=()):
                     continue
                 done_inos.add(ino)
                 size, mtime = meta[0], meta[1] or None
-                refs = tbl.refs.get(ino) or t.refs.get(ino) or {(0, "file %d" % ino)}
+                refs = tbl.refs.get(ino) or t.refs.get(ino) or \
+                    (live[origin].refs.get(ino) if origin is not None else None) or {(0, "file %d" % ino)}
                 if is_old:
                     ext = fs.extents_of(tbl, ino)
                     tot = sum(e - s for s, e in ext)
@@ -8283,7 +8294,8 @@ def main():
     p.add_argument("--also", action="append", metavar="DISK", help="another disk of the same NAS or RAID set")
     p.set_defaults(fn=cmd_scan)
 
-    p = sp.add_parser("recover", help="rebuild files with names: NTFS (incl. deleted), ext4, WD My Cloud Home")
+    p = sp.add_parser("recover", help="rebuild files with names: NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs, XFS, "
+                                      "RAID and LVM sets, WD My Cloud Home")
     p.add_argument("image")
     p.add_argument("outdir")
     p.add_argument("--map")

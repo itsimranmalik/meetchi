@@ -17,7 +17,8 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 | Windows drives (NTFS) | Names, folders and dates, including deleted files. It reports whether each deleted file has been overwritten, and handles fragmented, sparse and compressed files. It finds lost partitions and works with a damaged boot sector or MFT. |
 | USB sticks, SD cards, cameras (FAT12/16/32, exFAT) | Names, folders and dates, including deleted files and folders and long file names |
 | Mac drives (APFS, HFS+) | Names, folders and dates, including deleted files that the drive's records still describe, files in APFS snapshots and Apple-compressed files. Rebuilds names and folders even when the APFS index is damaged. |
-| Linux and NAS drives (ext2/3/4) | All existing files with names and folders |
+| NAS drives (Synology, UGREEN, QNAP and others) | Select all of the NAS's drives together. Meetchi rebuilds the RAID set (RAID 0, 1, 5, 6, 10 or linear, with one disk missing where the RAID level allows) and any LVM volume (including Synology SHR), then recovers from the Btrfs, ext4 or XFS inside. On Btrfs this includes shared folders, snapshots, compressed files and deleted files. |
+| Linux drives (ext2/3/4, Btrfs, XFS) | All existing files with names and folders, plus deleted files on Btrfs |
 | iPhone and iPad backups (made by iTunes or Finder) | Photos, videos, WhatsApp media, message attachments, voice memos and app documents, with their real names and dates. A backup stores them under coded names, so Meetchi rebuilds them from its `Manifest.db`. |
 | Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
@@ -163,6 +164,7 @@ python meetchi.py carve   SOURCE OUTDIR     deep scan by file content
 python meetchi.py wizard                    text-only guided mode
 python meetchi.py gui                       open the window
 python meetchi.py health  DEVICE            drive health in plain words
+python meetchi.py recover DISK1 OUTDIR --also DISK2 --also DISK3    a NAS or RAID set
 python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 
@@ -198,6 +200,7 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * NTFS: deleted, fragmented, compressed and sparse files, a wiped partition table, boot sector and MFT record
 * FAT12/16/32 and exFAT, including deleted files and folders
 * ext3 and ext4 variants
+* NAS disks made with the real Linux tools on GitHub's machines (`NAS test disks` workflow): a Synology-style SHR (RAID 5 + LVM + Btrfs with shared folders, a snapshot, compression and deleted files), also with a disk missing; RAID 0/1/6/10 and linear arrays, striped LVM, Btrfs RAID 1 and XFS with 2,600 files
 * APFS (normal and case sensitive) and HFS+ disks made on GitHub's macOS machines (`Mac test disks` workflow): 3,000 files, fragmented files, hard links, compressed files, deleted files, an encrypted volume and a wiped APFS index
 * A simulated WD My Cloud Home disk
 * The window in English and Tamil, light and dark, plus screenshots taken on GitHub's Windows and macOS machines (`tests/ci_screens.py`, Window screenshots workflow). Under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
@@ -209,7 +212,8 @@ They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs
 
 ## Limits
 
-* Multi-disk NAS volumes (mdadm, LVM, btrfs) are only covered by the deep scan.
+* NAS: LVM thin volumes, ZFS (TrueNAS) and Btrfs's own RAID 5/6 across several disks aren't supported yet. RAID 6 with two disks missing can't be rebuilt.
+* Zstandard compressed Btrfs files need the Meetchi app, Python 3.14, or the `zstandard` package when running the script.
 * FileVault encrypted Mac volumes can't be read. Neither can the internal SSDs of Macs with a T2 or Apple silicon chip, which are encrypted by the hardware.
 * Deleted files on APFS: Meetchi finds those that older copies of the drive's index or snapshots still describe. Those copies are reused quickly, so after much use, names may be gone and only the deep scan finds the contents.
 * APFS snapshot reading has not been tested on a real snapshot, because they can't be made on GitHub's Mac machines.

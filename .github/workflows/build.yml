@@ -21,26 +21,26 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install PyInstaller
-        run: python -m pip install pyinstaller pillow
+        run: python -m pip install pyinstaller pillow zstandard
       - name: Smoke test
         run: python meetchi.py --help
 
       - name: Build for Windows
         if: runner.os == 'Windows'
         run: |
-          pyinstaller --onefile --windowed --uac-admin --name Meetchi --icon assets/meetchi.ico --hidden-import PIL.ImageTk meetchi.py
+          pyinstaller --onefile --windowed --uac-admin --name Meetchi --icon assets/meetchi.ico --hidden-import PIL.ImageTk --hidden-import zstandard meetchi.py
           Compress-Archive -Path dist/Meetchi.exe -DestinationPath dist/Meetchi-Windows.zip
       - name: Build for macOS
         if: runner.os == 'macOS'
         run: |
-          pyinstaller --windowed --name Meetchi --icon assets/meetchi.icns --osx-bundle-identifier com.itsimranmalik.meetchi --hidden-import PIL.ImageTk meetchi.py
+          pyinstaller --windowed --name Meetchi --icon assets/meetchi.icns --osx-bundle-identifier com.itsimranmalik.meetchi --hidden-import PIL.ImageTk --hidden-import zstandard meetchi.py
           dist/Meetchi.app/Contents/MacOS/Meetchi --help
           cd dist && ditto -c -k --keepParent Meetchi.app Meetchi-macOS.zip
       - name: Build for Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y python3-tk
-          pyinstaller --onefile --name meetchi --hidden-import PIL.ImageTk meetchi.py
+          pyinstaller --onefile --name meetchi --hidden-import PIL.ImageTk --hidden-import zstandard meetchi.py
           ./dist/meetchi --help
           cd dist && tar czf Meetchi-Linux.tar.gz meetchi
 
