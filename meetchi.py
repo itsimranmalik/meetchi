@@ -9342,8 +9342,21 @@ def load_languages():
         pass
 
 
+_RTL_CHARS = re.compile("[\u0590-\u08FF\uFB1D-\uFDFF\uFE70-\uFEFF]")
+
+
 def tr(text):
-    """Translate UI text into the current language. Text with numbers or names in it matches %d/%s templates."""
+    """Translate UI text into the current language. Text with numbers or names in it matches %d/%s templates.
+    Right-to-left results are wrapped in a right-to-left embedding, so a line that mixes Urdu or Arabic with
+    English words (SSD, iPhone) reads in the right order on every system."""
+    out = _tr(text)
+    if LANG["code"] in RTL_LANGS and isinstance(out, str) and _RTL_CHARS.search(out) and \
+            not out.startswith("\u202b"):
+        return "\u202b" + out + "\u202c"
+    return out
+
+
+def _tr(text):
     if LANG["code"] == "en" or not isinstance(text, str) or not text.strip():
         return text
     table = LANG["tables"].get(LANG["code"], {})
