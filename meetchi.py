@@ -645,6 +645,10 @@ def detect_fs(src, off, size):
         return "ext2/3/4", off
     if src.read(off + 32, 4) == b"NXSB":
         return "APFS", off
+    if src.read(off + 0x10040, 8) == b"_BHRfS_M":
+        return "Btrfs", off
+    if src.read(off, 4) == b"XFSB":
+        return "XFS", off
     if hfs_find(src, off, size) is not None:
         return ("HFSX" if b"HX" in (src.read(off + 1024, 2), src.read(off + (size or 0) - 1024, 2)) else "HFS+"), off
     if size and size > 1024:                   # damaged NTFS boot sector: try the backup copy
@@ -750,27 +754,38 @@ def deep_find_ntfs(src):
 
 def cmd_scan(a):
     src = open_source(a.image, a.map)
+    alsos = [open_source(p) for p in (getattr(a, "also", None) or [])]
     print("Size: %s (%d bytes)\n" % (human(src.size), src.size))
-    parts = find_partitions(src)
+    parts = discover_volumes([src] + alsos)
     if not parts:
         print("No partition table found.")
     for n, p in enumerate(parts, 1):
-        print("Partition %d: start %d  size %s  %s  file system: %s" % (
-            n, p["start"], human(p["size"]), p["type"], p["fs"]))
+        where = "" if p.get("src") in (src, None) else "  on %s" % p["src"].path
+        print("Partition %d: start %d  size %s  %s  file system: %s%s" % (
+            n, p["start"], human(p["size"]), p["type"], p["fs"], where))
+        src_p = p.get("src", src)
+        if p["fs"] == "Btrfs":
+            try:
+                b = Btrfs(src_p, p["start"], p.get("extra", ()))
+                subs = [r.get("name") for t, r in b.roots().items() if t != 5]
+                print("    label '%s', %d subvolume(s)%s" % (b.label, len(subs),
+                                                         (": " + ", ".join(sorted(x for x in subs if x)[:8])) if subs else ""))
+            except ValueError as e:
+                print("    unreadable: %s" % e)
         if p["boot"] != p["start"]:
             print("    primary boot sector damaged, backup found at offset %d" % p["boot"])
         if p["fs"] in ENCRYPTED_HELP:
             print("    " + ENCRYPTED_HELP[p["fs"]])
         if p["fs"] == "APFS":
             try:
-                for v in APFS(src, p["start"]).volumes():
+                for v in APFS(src_p, p["start"]).volumes():
                     print("    volume '%s'%s, %s used%s" % (v.name, (" (%s)" % v.role_name) if v.role_name else "",
                                                        human(v.used), ", FileVault encrypted" if v.encrypted else ""))
             except ValueError as e:
                 print("    container damaged (%s); 'recover --thorough' rebuilds it from what's left" % e)
         if p["fs"].startswith("ext"):
             try:
-                if is_mch(Ext4(src, p["start"])):
+                if is_mch(Ext4(src_p, p["start"])):
                     print("    WD My Cloud Home / SanDisk ibi data partition (names will be rebuilt)")
             except ValueError:
                 pass
@@ -3319,6 +3334,1236 @@ def recover_hfs(src, start, outdir, vi, a, exts, size=None):
                                 counts="%d existing files, %d deleted files found" % (n_live, n_del))]
 
 
+# --------------------------------------------------------------------------
+# NAS drives: Linux software RAID (md), LVM, Btrfs and XFS
+# (Synology, UGREEN, QNAP, Netgear ReadyNAS, TrueNAS SCALE apps, Linux servers)
+# --------------------------------------------------------------------------
+
+class SubSource:
+    """A slice of another source (a partition, or a RAID member's data area)."""
+
+    def __init__(self, base, off, size, label=""):
+        self.base, self.off, self.size = base, off, max(0, size)
+        self.label = label or getattr(base, "path", "")
+        self.path = self.label
+        self.device = False
+        self.sector = 512
+        self.bad = []
+
+    @property
+    def read_errors(self):
+        return self.base.read_errors
+
+    def read(self, off, n):
+        if off < 0:
+            n += off
+            off = 0
+        n = min(n, self.size - off)
+        if n <= 0:
+            return b""
+        return self.base.read(self.off + off, n)
+
+    def damaged(self, off, n):
+        return self.base.damaged(self.off + off, n)
+
+
+class MappedSource:
+    """A virtual drive made of pieces of other sources: RAID arrays and LVM volumes.
+    Subclasses implement pieces(off, n) -> [(source or None, offset, length)]; None means zeros."""
+    device = False
+    sector = 512
+    bad = []
+
+    def __init__(self, size, label):
+        self.size, self.label, self.path = size, label, label
+        self.members = []
+
+    @property
+    def read_errors(self):
+        return sum(m.read_errors for m in self.members if m is not None)
+
+    def read(self, off, n):
+        if off < 0:
+            n += off
+            off = 0
+        n = min(n, self.size - off)
+        if n <= 0:
+            return b""
+        out = []
+        for src, o, k in self.pieces(off, n):
+            if src is None:
+                out.append(bytes(k))
+            elif callable(src):
+                out.append(src(o, k))
+            else:
+                out.append(src.read(o, k))
+        return b"".join(out)
+
+    def damaged(self, off, n):
+        for src, o, k in self.pieces(off, n):
+            if src is not None and not callable(src) and src.damaged(o, k):
+                return True
+        return False
+
+
+# ---- md RAID superblocks
+
+MD_MAGIC = 0xa92b4efc
+MD_LEVELS = {0xFFFFFFFF: "linear", 0: "RAID 0", 1: "RAID 1", 4: "RAID 4", 5: "RAID 5", 6: "RAID 6", 10: "RAID 10"}
+
+
+def md_superblock(src, off, size):
+    """md member info for a partition or disk, or None."""
+    cands = [(off + 4096, "1.2"), (off, "1.1")]
+    if size and size > 1 << 20:
+        cands.append((off + ((size - 8192) & ~4095), "1.0"))
+        cands.append((off + (size & ~65535) - 65536, "0.90"))
+    for at, ver in cands:
+        b = src.read(at, 4096 if ver != "0.90" else 4096)
+        if len(b) < 256 or u32(b, 0) != MD_MAGIC:
+            continue
+        if ver == "0.90":
+            if u32(b, 4) != 0:
+                continue
+            words = [u32(b, 4 * i) for i in range(1024)]
+            level = words[7]
+            return {"version": "0.90", "uuid": b[20:24] + b[52:64], "name": "", "level": level,
+                    "layout": words[64], "chunk": words[65], "raid_disks": words[10],
+                    "role": words[995], "data_offset": off, "data_size": words[8] * 1024,
+                    "events": (words[39] << 32) | words[40], "at": at}
+        if u32(b, 4) != 1:
+            continue
+        max_dev = u32(b, 220)
+        devn = u32(b, 160)
+        role = u16(b, 256 + 2 * devn) if devn < max_dev and 256 + 2 * devn + 2 <= len(b) else 0xFFFF
+        return {"version": ver, "uuid": b[16:32], "name": b[32:64].split(b"\0")[0].decode("utf-8", "replace"),
+                "level": u32(b, 72), "layout": u32(b, 76), "chunk": u32(b, 88) * 512,
+                "raid_disks": u32(b, 92), "role": role, "data_offset": off + u64(b, 128) * 512,
+                "data_size": u64(b, 136) * 512, "comp_size": u64(b, 80) * 512, "events": u64(b, 200), "at": at}
+    return None
+
+
+class MdArray(MappedSource):
+    def __init__(self, info, members):
+        """members: {role: SubSource of the member's data area}."""
+        self.info = info
+        self.level = info["level"]
+        self.n = info["raid_disks"]
+        self.chunk = info["chunk"] or 65536
+        self.layout = info["layout"]
+        self.m = members
+        comp = min((s.size for s in members.values()), default=0)
+        if info.get("comp_size"):
+            comp = min(comp, info["comp_size"]) if comp else info["comp_size"]
+        self.comp = comp - comp % self.chunk if self.level not in (1, 0xFFFFFFFF) else comp
+        lvl = self.level
+        if lvl == 1:
+            size = comp
+        elif lvl == 0:
+            size = self.comp * self.n
+        elif lvl in (4, 5):
+            size = self.comp * (self.n - 1)
+        elif lvl == 6:
+            size = self.comp * (self.n - 2)
+        elif lvl == 10:
+            near = self.layout & 0xFF or 2
+            size = self.comp * self.n // near
+        elif lvl == 0xFFFFFFFF:
+            size = sum(members[r].size for r in sorted(members))
+        else:
+            raise ValueError("RAID level %d isn't supported" % lvl)
+        name = info.get("name") or ""
+        label = "%s%s" % (MD_LEVELS.get(lvl, "RAID"), (" '%s'" % name) if name else "")
+        MappedSource.__init__(self, size, label)
+        self.members = list(members.values())
+        self.missing = [r for r in range(self.n) if r not in members] if lvl != 0xFFFFFFFF else []
+
+    def usable(self):
+        lvl, miss = self.level, len(self.missing)
+        if lvl == 1:
+            return bool(self.m)
+        if lvl in (4, 5):
+            return miss <= 1
+        if lvl == 6:
+            return miss <= 1
+        if lvl == 10:
+            near = self.layout & 0xFF or 2
+            return all(any(((c * near + k) % self.n) in self.m for k in range(near)) for c in range(self.n))
+        return miss == 0
+
+    def _parity_layout(self, stripe):
+        n, lay = self.n, self.layout
+        if self.level == 4:
+            return n - 1, None, lambda d: d
+        if self.level == 6:
+            pd = n - 1 - (stripe % n)
+            qd = (pd + 1) % n
+            return pd, qd, lambda d: (pd + 2 + d) % n
+        pd = (n - 1 - (stripe % n)) if lay in (0, 2) else (stripe % n)
+        if lay in (2, 3):
+            return pd, None, lambda d: (pd + 1 + d) % n
+        return pd, None, lambda d: d if d < pd else d + 1
+
+    def _rebuild(self, stripe, missing_disk, o, k):
+        """XOR of the other disks in the stripe row (one disk missing, RAID 4/5/6 P)."""
+        pd, qd, _ = self._parity_layout(stripe)
+        acc = None
+        for disk in range(self.n):
+            if disk in (missing_disk, qd):
+                continue
+            src = self.m.get(disk)
+            if src is None:
+                return bytes(k)
+            d = int.from_bytes(src.read(o, k), "little")
+            acc = d if acc is None else acc ^ d
+        return (acc or 0).to_bytes(k, "little")
+
+    def pieces(self, off, n):
+        out = []
+        lvl, chunk = self.level, self.chunk
+        while n > 0:
+            if lvl == 1:
+                src = next(iter(self.m.values()))
+                out.append((src, off, n))
+                break
+            if lvl == 0xFFFFFFFF:
+                base = 0
+                for r in sorted(self.m):
+                    s = self.m[r]
+                    if off < base + s.size:
+                        k = min(n, base + s.size - off)
+                        out.append((s, off - base, k))
+                        break
+                    base += s.size
+                else:
+                    out.append((None, off, n))
+                    break
+                off += k
+                n -= k
+                continue
+            c, within = divmod(off, chunk)
+            k = min(n, chunk - within)
+            if lvl == 0:
+                disk, row = c % self.n, c // self.n
+                out.append((self.m.get(disk), row * chunk + within, k))
+            elif lvl == 10:
+                near = self.layout & 0xFF or 2
+                for copy in range(near):
+                    slot = c * near + copy
+                    disk, row = slot % self.n, slot // self.n
+                    if disk in self.m:
+                        out.append((self.m[disk], row * chunk + within, k))
+                        break
+                else:
+                    out.append((None, 0, k))
+            else:
+                data_disks = self.n - (2 if lvl == 6 else 1)
+                stripe, d = divmod(c, data_disks)
+                _pd, _qd, dmap = self._parity_layout(stripe)
+                disk = dmap(d)
+                o = stripe * chunk + within
+                if disk in self.m:
+                    out.append((self.m[disk], o, k))
+                else:
+                    out.append((lambda oo, kk, s=stripe, dd=disk: self._rebuild(s, dd, oo, kk), o, k))
+            off += k
+            n -= k
+        return out
+
+
+# ---- LVM2
+
+def lvm_label(src, off):
+    """(pv uuid, metadata text) if an LVM physical volume starts here."""
+    for sec in range(4):
+        b = src.read(off + 512 * sec, 512)
+        if b[:8] == b"LABELONE" and b[24:32] == b"LVM2 001":
+            ph = b[u32(b, 20):]
+            uuid = ph[:32].decode("ascii", "replace")
+            p = 40
+            while p + 16 <= len(ph) and u64(ph, p):        # data areas
+                p += 16
+            p += 16
+            texts = []
+            while p + 16 <= len(ph) and u64(ph, p):        # metadata areas
+                mda_off, mda_size = u64(ph, p), u64(ph, p + 8)
+                hdr = src.read(off + mda_off, 512)
+                if hdr[4:20] == b" LVM2 x[5A%r0N*>":
+                    rl = 40
+                    while rl + 24 <= 512 and u64(hdr, rl + 8):
+                        o, size = u64(hdr, rl), u64(hdr, rl + 8)
+                        if o + size <= mda_size:
+                            t = src.read(off + mda_off + o, size)
+                        else:                              # wraps round the circular buffer
+                            first = mda_size - o
+                            t = src.read(off + mda_off + o, first) + src.read(off + mda_off + 512, size - first)
+                        texts.append(t.split(b"\0")[0].decode("utf-8", "replace"))
+                        rl += 24
+                p += 16
+            return uuid, (texts[-1] if texts else "")
+    return None
+
+
+def lvm_parse(text):
+    """LVM's metadata text format into nested dicts."""
+    toks = re.findall(r'"(?:[^"\\]|\\.)*"|[{}\[\]=,]|[^\s{}\[\]=,#"]+|#[^\n]*', text)
+    toks = [t for t in toks if not t.startswith("#")]
+    pos = 0
+
+    def value():
+        nonlocal pos
+        t = toks[pos]
+        pos += 1
+        if t == "[":
+            arr = []
+            while toks[pos] != "]":
+                if toks[pos] == ",":
+                    pos += 1
+                    continue
+                arr.append(value())
+            pos += 1
+            return arr
+        if t.startswith('"'):
+            return t[1:-1]
+        try:
+            return int(t)
+        except ValueError:
+            return t
+
+    def block():
+        nonlocal pos
+        d = {}
+        while pos < len(toks) and toks[pos] != "}":
+            name = toks[pos]
+            pos += 1
+            if pos < len(toks) and toks[pos] == "{":
+                pos += 1
+                d[name] = block()
+                pos += 1
+            elif pos < len(toks) and toks[pos] == "=":
+                pos += 1
+                d[name] = value()
+        return d
+    try:
+        return block()
+    except IndexError:
+        return {}
+
+
+class LvmVolume(MappedSource):
+    def __init__(self, vg, name, lv, pvs):
+        """pvs: {pv name in metadata: (source, pe_start bytes)}."""
+        self.ext = vg.get("extent_size", 8192) * 512
+        segs = []
+        for k, seg in lv.items():
+            if k.startswith("segment") and isinstance(seg, dict):
+                segs.append(seg)
+        self.segs = sorted(segs, key=lambda s: s.get("start_extent", 0))
+        for s in self.segs:
+            if s.get("type") not in ("striped", "linear"):
+                raise ValueError("LVM %s volumes aren't supported yet" % s.get("type"))
+        self.pvs = pvs
+        size = sum(s.get("extent_count", 0) for s in self.segs) * self.ext
+        MappedSource.__init__(self, size, "LVM '%s/%s'" % (vg.get("_name", ""), name))
+        self.members = [p[0] for p in pvs.values()]
+        self.missing = [s for seg in self.segs for s in seg.get("stripes", [])[0::2] if s not in pvs]
+
+    def pieces(self, off, n):
+        out = []
+        while n > 0:
+            ext_no, within = divmod(off, self.ext)
+            seg = None
+            for s in self.segs:
+                if s["start_extent"] <= ext_no < s["start_extent"] + s["extent_count"]:
+                    seg = s
+                    break
+            if seg is None:
+                out.append((None, off, n))
+                break
+            stripes = seg.get("stripes", [])
+            count = seg.get("stripe_count", 1)
+            seg_off = (ext_no - seg["start_extent"]) * self.ext + within
+            seg_left = (seg["start_extent"] + seg["extent_count"]) * self.ext - off
+            if count <= 1:
+                pv, pe = stripes[0], stripes[1]
+                k = min(n, seg_left)
+                src = self.pvs.get(pv)
+                out.append((src[0] if src else None, (src[1] if src else 0) + pe * self.ext + seg_off, k))
+            else:
+                ss = seg.get("stripe_size", 128) * 512
+                c, w = divmod(seg_off, ss)
+                k = min(n, ss - w, seg_left)
+                i, row = c % count, c // count
+                pv, pe = stripes[2 * i], stripes[2 * i + 1]
+                src = self.pvs.get(pv)
+                out.append((src[0] if src else None, (src[1] if src else 0) + pe * self.ext + row * ss + w, k))
+            off += k
+            n -= k
+        return out
+
+
+def lvm_volumes(pv_list):
+    """pv_list: [(source, uuid, metadata text)] -> [(LvmVolume or None, message)]."""
+    groups = {}
+    for src, uuid, text in pv_list:
+        cfg = lvm_parse(text)
+        for vgname, vg in cfg.items():
+            if isinstance(vg, dict) and "physical_volumes" in vg:
+                g = groups.setdefault(vg.get("id", vgname), {"vg": vg, "name": vgname, "pvs": {}})
+                if vg.get("seqno", 0) > g["vg"].get("seqno", 0):
+                    g["vg"], g["name"] = vg, vgname
+                g["pvs"][uuid] = src
+    out = []
+    for g in groups.values():
+        vg = g["vg"]
+        vg["_name"] = g["name"]
+        pvs = {}
+        for pvname, pv in vg.get("physical_volumes", {}).items():
+            src = g["pvs"].get(str(pv.get("id", "")).replace("-", ""))
+            if src is not None:
+                pvs[pvname] = (src, pv.get("pe_start", 2048) * 512)
+        for lvname, lv in vg.get("logical_volumes", {}).items():
+            if not isinstance(lv, dict):
+                continue
+            status = lv.get("status", [])
+            if "VISIBLE" not in status and lv.get("segment1", {}).get("type") not in (None, "striped", "linear"):
+                continue
+            try:
+                v = LvmVolume(vg, lvname, lv, pvs)
+            except ValueError as e:
+                out.append((None, "volume %s/%s: %s" % (g["name"], lvname, e)))
+                continue
+            msg = ""
+            if v.missing:
+                msg = "%s: %d of its disks are missing; files on them will be zeros" % (v.label, len(set(v.missing)))
+            out.append((v, msg))
+    return out
+
+
+# ---- Btrfs
+
+def lzo1x_decompress(src, limit):
+    """LZO1X, as used by Btrfs compression."""
+    out = bytearray()
+    ip, n = 0, len(src)
+    state = 0
+
+    def run_length(base):
+        nonlocal ip
+        zeros = 0
+        while src[ip] == 0:
+            zeros += 1
+            ip += 1
+        v = zeros * 255 + base + src[ip]
+        ip += 1
+        return v
+
+    def copy_match(dist_back, t):
+        start = len(out) - dist_back
+        if start < 0:
+            raise ValueError("bad LZO data")
+        if dist_back >= t:
+            out.extend(out[start:start + t])
+        else:
+            for k in range(t):
+                out.append(out[start + k])
+
+    if src[0] > 17:
+        t = src[0] - 17
+        ip = 1
+        if t < 4:
+            out += src[ip:ip + t]
+            ip += t
+            state = t
+        else:
+            out += src[ip:ip + t]
+            ip += t
+            state = 4
+    while ip < n and len(out) < limit:
+        t = src[ip]
+        ip += 1
+        if t < 16:
+            if state == 0:
+                if t == 0:
+                    t = run_length(15)
+                t += 3
+                out += src[ip:ip + t]
+                ip += t
+                state = 4
+                continue
+            elif state != 4:
+                nxt = t & 3
+                dist = 1 + (t >> 2) + (src[ip] << 2)
+                ip += 1
+                copy_match(dist, 2)
+            else:
+                nxt = t & 3
+                dist = 1 + 0x800 + (t >> 2) + (src[ip] << 2)
+                ip += 1
+                copy_match(dist, 3)
+        elif t >= 64:
+            nxt = t & 3
+            dist = 1 + ((t >> 2) & 7) + (src[ip] << 3)
+            ip += 1
+            copy_match(dist, (t >> 5) + 1)
+        elif t >= 32:
+            t = (t & 31) + 2
+            if t == 2:
+                t = run_length(31) + 2
+            v = src[ip] | src[ip + 1] << 8
+            ip += 2
+            nxt = v & 3
+            copy_match(1 + (v >> 2), t)
+        else:
+            far = (t & 8) << 11
+            t = (t & 7) + 2
+            if t == 2:
+                t = run_length(7) + 2
+            v = src[ip] | src[ip + 1] << 8
+            ip += 2
+            nxt = v & 3
+            dist = far + (v >> 2)
+            if dist == 0:
+                break                               # end of stream
+            copy_match(dist + 0x4000, t)
+        state = nxt
+        if nxt:
+            out += src[ip:ip + nxt]
+            ip += nxt
+    return bytes(out[:limit])
+
+
+def btrfs_lzo(data, ram, sector=4096):
+    total = u32(data, 0)
+    p = 4
+    out = []
+    got = 0
+    while p + 4 <= min(total, len(data)) and got < ram:
+        left = sector - (p % sector)
+        if left < 4:
+            p += left
+            continue
+        seg = u32(data, p)
+        p += 4
+        piece = lzo1x_decompress(data[p:p + seg], min(sector, ram - got))
+        out.append(piece)
+        got += len(piece)
+        p += seg
+    return b"".join(out)
+
+
+def _zstd_module():
+    for name in ("compression.zstd", "zstandard", "pyzstd"):
+        try:
+            return __import__(name, fromlist=["x"])
+        except ImportError:
+            continue
+    return None
+
+
+def btrfs_decompress(kind, data, ram, sector=4096):
+    if kind == 1:
+        return zlib.decompressobj().decompress(data)[:ram]
+    if kind == 2:
+        return btrfs_lzo(data, ram, sector)
+    if kind == 3:
+        z = _zstd_module()
+        if z is None:
+            raise ValueError("Zstandard compressed (this copy of Meetchi has no Zstandard support)")
+        if hasattr(z, "ZstdDecompressor"):
+            return z.ZstdDecompressor().decompressobj().decompress(data)[:ram]
+        return z.decompress(data)[:ram]
+    raise ValueError("unknown Btrfs compression %d" % kind)
+
+
+class BtrfsTable:
+    def __init__(self):
+        self.inodes = {}     # ino -> [size, mtime, mode, gen]
+        self.refs = {}       # ino -> {(parent, name)}
+        self.ext = {}        # ino -> {file offset: (item bytes, gen)}
+
+    def add(self, oid, typ, off, d, gen=0):
+        if typ == 1 and len(d) >= 160:
+            old = self.inodes.get(oid)
+            if old is None or gen >= old[3]:
+                self.inodes[oid] = [u64(d, 16), u64(d, 136), u32(d, 52), gen]
+        elif typ == 12:
+            p = 0
+            while p + 10 <= len(d):
+                nl = u16(d, p + 8)
+                self.refs.setdefault(oid, set()).add((off, d[p + 10:p + 10 + nl].decode("utf-8", "replace")))
+                p += 10 + nl
+        elif typ == 13:
+            p = 0
+            while p + 18 <= len(d):
+                nl = u16(d, p + 16)
+                self.refs.setdefault(oid, set()).add((u64(d, p), d[p + 18:p + 18 + nl].decode("utf-8", "replace")))
+                p += 18 + nl
+        elif typ == 108 and len(d) >= 21:
+            e = self.ext.setdefault(oid, {})
+            if off not in e or gen >= e[off][1]:
+                e[off] = (d, gen)
+
+
+class Btrfs:
+    FS_TREE = 5
+
+    def __init__(self, src, start, extra=()):
+        sb = src.read(start + 0x10000, 4096)
+        if sb[0x40:0x48] != b"_BHRfS_M":
+            raise ValueError("not a Btrfs volume")
+        self.src, self.start, self.sb = src, start, sb
+        self.kind = "Btrfs"
+        self.nodesize, self.sectorsize = u32(sb, 0x94), u32(sb, 0x90)
+        self.fsid = sb[0x20:0x30]
+        self.meta_fsid = sb[0x23b:0x24b] if u64(sb, 0xbc) & 0x400 else self.fsid
+        self.vol_size = u64(sb, 0x70)
+        self.label = sb[0x12b:0x22b].split(b"\0")[0].decode("utf-8", "replace")
+        self.gen = u64(sb, 0x48)
+        self.devices = {u64(sb, 0xc9): (src, start)}
+        for s2, st2 in extra:                       # other disks of a multi-disk Btrfs
+            b2 = s2.read(st2 + 0x10000, 4096)
+            if b2[0x40:0x48] == b"_BHRfS_M" and b2[0x20:0x30] == self.fsid:
+                self.devices[u64(b2, 0xc9)] = (s2, st2)
+        self.ndevices = u64(sb, 0x88)
+        self.chunks = []
+        self.bad = 0
+        n = u32(sb, 0xa0)
+        arr = sb[0x32b:0x32b + n]
+        p = 0
+        while p + 17 + 48 <= len(arr):
+            logical = u64(arr, p + 9)
+            p += 17
+            num = u16(arr, p + 44)
+            self._add_chunk(logical, arr[p:p + 48 + 32 * num])
+            p += 48 + 32 * num
+        for oid, typ, off, d in self.tree(u64(sb, 0x58)):
+            if typ == 228:
+                self._add_chunk(off, d)
+        if not self.chunks:
+            raise ValueError("Btrfs chunk map unreadable")
+
+    def _add_chunk(self, logical, item):
+        if len(item) < 48:
+            return
+        num = u16(item, 44)
+        stripes = [(u64(item, 48 + 32 * i), u64(item, 56 + 32 * i)) for i in range(num) if 48 + 32 * i + 16 <= len(item)]
+        ch = (logical, u64(item, 0), u64(item, 24), u64(item, 16), num, u16(item, 46), stripes)
+        if all(c[0] != logical for c in self.chunks):
+            self.chunks.append(ch)
+            self.chunks.sort()
+
+    def _chunk(self, logical):
+        import bisect
+        i = bisect.bisect_right([c[0] for c in self.chunks], logical) - 1
+        if i >= 0 and logical < self.chunks[i][0] + self.chunks[i][1]:
+            return self.chunks[i]
+        return None
+
+    def pieces(self, logical, n):
+        """[(source, physical offset, length)] for a logical range."""
+        out = []
+        while n > 0:
+            ch = self._chunk(logical)
+            if ch is None:
+                out.append((None, 0, n))
+                break
+            start, length, typ, slen, num, sub, stripes = ch
+            rel = logical - start
+            k = min(n, start + length - logical)
+            if typ & (0x08 | 0x40 | 0x80 | 0x100):          # striped profiles
+                snr, within = divmod(rel, slen)
+                k = min(k, slen - within)
+                if typ & 0x08:
+                    idx, row = snr % num, snr // num
+                    cands = [idx]
+                elif typ & 0x40:
+                    factor = num // (sub or 2)
+                    row = snr // factor
+                    cands = [(snr % factor) * (sub or 2) + c for c in range(sub or 2)]
+                else:
+                    data = num - (2 if typ & 0x100 else 1)
+                    si = snr % data
+                    row = snr // data
+                    cands = [(row + si) % num]
+                phys = row * slen + within
+            else:                                         # single, DUP, RAID1, RAID1C3/4
+                cands = list(range(len(stripes)))
+                phys = rel
+            for c in cands:
+                if c < len(stripes) and stripes[c][0] in self.devices:
+                    src, st = self.devices[stripes[c][0]]
+                    out.append((src, st + stripes[c][1] + phys, k))
+                    break
+            else:
+                out.append((None, 0, k))
+            logical += k
+            n -= k
+        return out
+
+    def read_logical(self, logical, n):
+        return b"".join(bytes(k) if s is None else s.read(o, k) for s, o, k in self.pieces(logical, n))
+
+    def node(self, logical):
+        nd = self.read_logical(logical, self.nodesize)
+        if len(nd) < self.nodesize or nd[0x20:0x30] not in (self.fsid, self.meta_fsid) or u64(nd, 0x30) != logical:
+            self.bad += 1
+            return None
+        return nd
+
+    @staticmethod
+    def leaf_items(nd):
+        for i in range(u32(nd, 0x60)):
+            o = 0x65 + 25 * i
+            if o + 25 > len(nd):
+                break
+            doff, dsz = u32(nd, o + 17), u32(nd, o + 21)
+            yield u64(nd, o), nd[o + 8], u64(nd, o + 9), nd[0x65 + doff:0x65 + doff + dsz]
+
+    def tree(self, root, seen=None):
+        stack = [root]
+        seen = set() if seen is None else seen
+        while stack:
+            lg = stack.pop()
+            if not lg or lg in seen:
+                continue
+            seen.add(lg)
+            nd = self.node(lg)
+            if nd is None:
+                continue
+            if nd[0x64] == 0:
+                for it in self.leaf_items(nd):
+                    yield it
+            else:
+                for i in range(u32(nd, 0x60)):
+                    o = 0x65 + 33 * i
+                    if o + 33 <= len(nd):
+                        stack.append(u64(nd, o + 17))
+            check_stop()
+
+    def roots(self, tree_root=None):
+        """tree id -> {"bytenr", "flags", "name", "parent", "dirid"} from the root tree."""
+        out = {}
+        for oid, typ, off, d in self.tree(tree_root or u64(self.sb, 0x50)):
+            if typ == 132 and len(d) >= 239 and (oid == 5 or 256 <= oid < (1 << 64) - 256):
+                r = out.setdefault(oid, {})
+                r.update(bytenr=u64(d, 176), flags=u64(d, 208), gen=u64(d, 160))
+            elif typ == 144 and len(d) >= 18:
+                nl = u16(d, 16)
+                r = out.setdefault(oid, {})
+                r.update(parent=off, dirid=u64(d, 0), name=d[18:18 + nl].decode("utf-8", "replace"))
+        return {k: v for k, v in out.items() if "bytenr" in v}
+
+    def table(self, bytenr, seen=None, t=None):
+        t = t or BtrfsTable()
+        for oid, typ, off, d in self.tree(bytenr, seen):
+            t.add(oid, typ, off, d)
+        return t
+
+    def older_roots(self):
+        """Root trees from the backup copies in the superblock (newest first, older than now)."""
+        out = []
+        for i in range(4):
+            o = 0xb2b + 168 * i
+            tr, gen = u64(self.sb, o), u64(self.sb, o + 8)
+            if tr and gen < self.gen:
+                out.append((gen, tr))
+        return [tr for _g, tr in sorted(out, reverse=True)]
+
+    def write_file(self, t, ino, size, f):
+        ext = t.ext.get(ino, {})
+        pos = 0
+        for fo in sorted(ext):
+            if fo >= size or pos >= size:
+                break
+            it = ext[fo][0]
+            comp, typ = it[16], it[20]
+            if fo > pos:
+                _zero_fill(f, fo - pos)
+                pos = fo
+            if typ == 0:
+                data = it[21:]
+                if comp:
+                    data = btrfs_decompress(comp, data, u64(it, 8), self.sectorsize)
+                data = data[:size - fo]
+                if fo + len(data) > pos:
+                    f.write(data[pos - fo:])
+                    pos = fo + len(data)
+                continue
+            if len(it) < 53:
+                continue
+            dbn, dnb, xoff, nb = u64(it, 21), u64(it, 29), u64(it, 37), u64(it, 45)
+            end = min(fo + nb, size)
+            if end <= pos:
+                continue
+            skip = pos - fo
+            if dbn == 0 or typ == 2:
+                _zero_fill(f, end - pos)
+            elif comp:
+                data = btrfs_decompress(comp, self.read_logical(dbn, dnb), u64(it, 8), self.sectorsize)
+                piece = data[xoff + skip:xoff + (end - fo)]
+                f.write(piece + bytes(end - pos - len(piece)))
+            else:
+                lg, left = dbn + xoff + skip, end - pos
+                while left > 0:
+                    check_stop()
+                    k = min(left, 4 << 20)
+                    f.write(self.read_logical(lg, k))
+                    lg += k
+                    left -= k
+            pos = end
+        if pos < size:
+            _zero_fill(f, size - pos)
+
+    def extents_of(self, t, ino):
+        out = []
+        for d, _g in t.ext.get(ino, {}).values():
+            if len(d) >= 53 and d[20] in (1, 2) and u64(d, 21):
+                out.append((u64(d, 21), u64(d, 21) + u64(d, 29)))
+        return out
+
+    def deep_tables(self, ids):
+        """Every old file system tree leaf still on the disks, for the 'thorough' option."""
+        tables = {}
+        targets = []
+        for devid, (src, st) in self.devices.items():
+            for ch in self.chunks:
+                start, length, typ, slen, num, sub, stripes = ch
+                if not typ & 4 or typ & (0x08 | 0x40 | 0x80 | 0x100):     # metadata, not striped
+                    continue
+                for sd, so in stripes:
+                    if sd == devid:
+                        targets.append((src, st + so, length, start))
+        total = sum(t[2] for t in targets) or 1
+        prog = Progress("Searching    ", total)
+        done = 0
+        ns = self.nodesize
+        for src, phys, length, logical in targets:
+            pos = 0
+            while pos < length:
+                check_stop()
+                k = min(8 << 20, length - pos)
+                data = src.read(phys + pos, k)
+                for o in range(0, len(data) - ns + 1, ns):
+                    if data[o + 0x20:o + 0x30] not in (self.fsid, self.meta_fsid) or data[o + 0x64] != 0:
+                        continue
+                    if u64(data, o + 0x30) != logical + pos + o:
+                        continue
+                    owner = u64(data, o + 0x58)
+                    if owner not in ids:
+                        continue
+                    gen = u64(data, o + 0x50)
+                    t = tables.setdefault(owner, BtrfsTable())
+                    for oid, typ, off, d in self.leaf_items(data[o:o + ns]):
+                        t.add(oid, typ, off, d, gen)
+                pos += k
+                done += k
+                prog.show(done, "")
+        prog.show(total, "", force=True)
+        prog.done()
+        return tables
+
+
+def btrfs_dirs(tables):
+    dirs = {}
+    for t in tables:
+        for ino, refs in t.refs.items():
+            meta = t.inodes.get(ino)
+            if meta and (meta[2] & 0o170000) == 0o040000 and ino not in dirs and refs:
+                dirs[ino] = sorted(refs)[0]
+    return dirs
+
+
+def btrfs_path(dirs, parent):
+    comps, seen = [], set()
+    while parent != 256:
+        if parent in seen or parent not in dirs or len(comps) > 255:
+            return ["Lost folders", "folder %d" % parent] + comps[::-1]
+        seen.add(parent)
+        parent, name = dirs[parent]
+        comps.append(safe_name(name))
+    return comps[::-1]
+
+
+def recover_btrfs(src, start, outdir, vi, a, exts, size=None, extra=()):
+    try:
+        fs = Btrfs(src, start, extra)
+    except ValueError as e:
+        print("  cannot open Btrfs: %s" % e)
+        return vi, []
+    vi += 1
+    print("\nVolume %d: Btrfs%s, %s, node %d bytes%s" % (
+        vi, (" '%s'" % fs.label) if fs.label else "", human(fs.vol_size), fs.nodesize,
+        "" if len(fs.devices) >= fs.ndevices else ", %d of %d disks present" % (len(fs.devices), fs.ndevices)))
+    roots = fs.roots()
+    if not roots:
+        print("  The Btrfs root tree is unreadable; trying the backup copies.")
+        for tr in fs.older_roots():
+            roots = fs.roots(tr)
+            if roots:
+                break
+    # where each subvolume sits (Synology shared folders are subvolumes)
+    live = {}
+    seen = set()
+    for tid, r in roots.items():
+        try:
+            live[tid] = fs.table(r["bytenr"], seen)
+        except Exception as e:
+            print("  subvolume %d unreadable: %s" % (tid, e))
+    live_dirs = {tid: btrfs_dirs([t]) for tid, t in live.items()}
+
+    def subvol_path(tid, depth=0):
+        r = roots.get(tid, {})
+        if tid == 5 or "parent" not in r or depth > 64:
+            return [] if tid == 5 else ["subvolume %d" % tid]
+        p = r["parent"]
+        base = subvol_path(p, depth + 1)
+        pdirs = live_dirs.get(p, {})
+        return base + (btrfs_path(pdirs, r["dirid"]) if r["dirid"] != 256 else []) + [safe_name(r["name"])]
+    snapshots = {tid for tid, r in roots.items() if r.get("flags", 0) & 1 and tid != 5}
+    older = {}
+    for tr in fs.older_roots():
+        try:
+            for tid, r in fs.roots(tr).items():
+                if tid in live and r["bytenr"] != roots[tid]["bytenr"]:
+                    older.setdefault(tid, []).append(fs.table(r["bytenr"], seen))
+        except Exception:
+            continue
+    deep = {}
+    if getattr(a, "thorough", False):
+        print("  Searching the whole volume for old folder records...")
+        deep = fs.deep_tables(set(live))
+    live_ext = _Intervals([e for tid, t in live.items() for ino in t.ext for e in fs.extents_of(t, ino)])
+    files = []
+    n_live = n_del = n_snap = 0
+    live_rel = set()
+    for tid in sorted(live, key=lambda x: (x in snapshots, x)):
+        t = live[tid]
+        is_snap = tid in snapshots
+        base = subvol_path(tid)
+        dirs = btrfs_dirs([t] + older.get(tid, []) + ([deep[tid]] if tid in deep else []))
+        sources = [(t, False)] + [(ot, True) for ot in older.get(tid, [])] + ([(deep[tid], True)] if tid in deep else [])
+        done_inos = set()
+        for tbl, is_old in sources:
+            for ino, meta in tbl.inodes.items():
+                if (meta[2] & 0o170000) != 0o100000 or ino in done_inos:
+                    continue
+                if is_old and ino in t.inodes:
+                    continue
+                done_inos.add(ino)
+                size, mtime = meta[0], meta[1] or None
+                refs = tbl.refs.get(ino) or t.refs.get(ino) or {(0, "file %d" % ino)}
+                if is_old:
+                    ext = fs.extents_of(tbl, ino)
+                    tot = sum(e - s for s, e in ext)
+                    used = sum(live_ext.overlap(s, e) for s, e in ext)
+                    cond = "good" if not used else "possibly overwritten %d%%" % (100 * used // max(tot, 1))
+                else:
+                    cond = "good"
+                for parent, name in sorted(refs):
+                    rel = btrfs_path(dirs, parent) + [safe_name(name)]
+                    comps = base + rel
+                    if is_snap and not is_old:
+                        key = ("/".join(rel), size)
+                        if key in live_rel:
+                            continue
+                        top = "Snapshots"
+                        n_snap += 1
+                    elif is_old:
+                        top = "Deleted"
+                        n_del += 1
+                    else:
+                        top = "Existing"
+                        n_live += 1
+                        live_rel.add(("/".join(rel), size))
+                    files.append(MacFile(top, comps, size, mtime, cond, "subvolume %d inode %d" % (tid, ino),
+                                         lambda f, tbl=tbl, ino=ino, size=size: fs.write_file(tbl, ino, size, f),
+                                         top != "Existing"))
+    msg = "%d existing files, %d deleted files found" % (n_live, n_del)
+    if snapshots:
+        msg += ", %d more in %d snapshot(s)" % (n_snap, len(snapshots))
+    return vi, [recover_listing(src, files, outdir, vi, a, exts, counts=msg)]
+
+
+# ---- XFS
+
+class XFS:
+    def __init__(self, src, start):
+        sb = src.read(start, 512)
+        if sb[:4] != b"XFSB":
+            raise ValueError("not an XFS volume")
+        self.src, self.start, self.sb = src, start, sb
+        self.kind = "XFS"
+        self.bs = be32(sb, 4)
+        self.vol_size = be64(sb, 8) * self.bs
+        self.rootino = be64(sb, 56)
+        self.agblocks, self.agcount = be32(sb, 84), be32(sb, 88)
+        self.isize, self.inopb = be16(sb, 104), be16(sb, 106)
+        self.label = sb[108:120].split(b"\0")[0].decode("utf-8", "replace")
+        self.blocklog, self.inopblog, self.agblklog = sb[120], sb[123], sb[124]
+        self.dirblk = self.bs << sb[192]
+        self.v5 = (be16(sb, 100) & 0xF) == 5
+        self.ftype = bool(be32(sb, 216) & 1) if self.v5 else bool(be32(sb, 200) & 0x200)
+        self.bigtime = self.v5 and bool(be32(sb, 216) & 8)
+        self.core = 176 if self.v5 else 100
+
+    def fsb(self, b):
+        """File system block number -> byte offset."""
+        ag, agb = b >> self.agblklog, b & ((1 << self.agblklog) - 1)
+        return self.start + (ag * self.agblocks + agb) * self.bs
+
+    def inode(self, ino):
+        ag = ino >> (self.agblklog + self.inopblog)
+        agb = (ino >> self.inopblog) & ((1 << self.agblklog) - 1)
+        k = ino & ((1 << self.inopblog) - 1)
+        off = self.start + (ag * self.agblocks + agb) * self.bs + k * self.isize
+        d = self.src.read(off, self.isize)
+        if d[:2] != b"IN":
+            return None
+        return d
+
+    def mtime(self, d):
+        if self.bigtime and be64(d, 120) & 8:
+            return be64(d, 40) // 1000000000 - (1 << 31)
+        v = be32(d, 40)
+        return v - (1 << 32) if v >= 1 << 31 else v
+
+    def fork(self, d):
+        size = d[82] * 8 if d[82] else self.isize - self.core
+        return d[self.core:self.core + size]
+
+    @staticmethod
+    def _rec(b, o):
+        l0, l1 = be64(b, o), be64(b, o + 8)
+        return (l0 >> 9) & ((1 << 54) - 1), ((l0 & 0x1FF) << 43) | (l1 >> 21), l1 & ((1 << 21) - 1), l0 >> 63
+
+    def extents(self, d):
+        """[(file block, fs block, count, unwritten)] of an inode's data."""
+        fmt = d[5]
+        fork = self.fork(d)
+        if fmt == 2:
+            n = be32(d, 76)
+            return [self._rec(fork, 16 * i) for i in range(n) if 16 * i + 16 <= len(fork)]
+        if fmt == 3:
+            level, nrec = be16(fork, 0), be16(fork, 2)
+            maxr = (len(fork) - 4) // 16
+            ptrs = [be64(fork, 4 + maxr * 8 + 8 * i) for i in range(nrec)]
+            out = []
+            hdr = 72 if self.v5 else 24
+            stack = [(p, level - 1) for p in reversed(ptrs)]
+            seen = set()
+            while stack:
+                p, lvl = stack.pop()
+                if p in seen or len(seen) > 1 << 20:
+                    continue
+                seen.add(p)
+                blk = self.src.read(self.fsb(p), self.bs)
+                if blk[:4] not in (b"BMAP", b"BMA3"):
+                    continue
+                n = be16(blk, 6)
+                if be16(blk, 4) == 0:
+                    out += [self._rec(blk, hdr + 16 * i) for i in range(n)]
+                else:
+                    mr = (self.bs - hdr) // 16
+                    kids = [be64(blk, hdr + mr * 8 + 8 * i) for i in range(n)]
+                    stack += [(c, lvl - 1) for c in reversed(kids)]
+            return out
+        return []
+
+    def write_file(self, d, f):
+        size = be64(d, 56)
+        pos = 0
+        for fb, sb_, cnt, unwritten in sorted(self.extents(d)):
+            off = fb * self.bs
+            if off >= size:
+                break
+            if off > pos:
+                _zero_fill(f, off - pos)
+                pos = off
+            n = min(cnt * self.bs, size - off) - (pos - off)
+            if n <= 0:
+                continue
+            if unwritten:
+                _zero_fill(f, n)
+            else:
+                _copy_span(self.src, f, self.fsb(sb_) + (pos - off), n)
+            pos += n
+        if pos < size:
+            _zero_fill(f, size - pos)
+
+    def listdir(self, d):
+        """[(name, inode)] of a directory inode."""
+        out = []
+        if d[5] == 1:                                  # short form, inside the inode
+            fork = self.fork(d)
+            count, i8 = fork[0], fork[1]
+            w = 8 if i8 else 4
+            p = 2 + w
+            for _ in range(count or i8):
+                if p + 3 > len(fork):
+                    break
+                nl = fork[p]
+                name = fork[p + 3:p + 3 + nl]
+                p += 3 + nl + (1 if self.ftype else 0)
+                ino = int.from_bytes(fork[p:p + w], "big")
+                p += w
+                out.append((name.decode("utf-8", "replace"), ino))
+            return out
+        leaf_start = (32 << 30) // self.bs
+        hdr = 64 if self.v5 else 16
+        for fb, sb_, cnt, _u in self.extents(d):
+            if fb >= leaf_start:
+                continue
+            raw = self.src.read(self.fsb(sb_), cnt * self.bs)
+            for o in range(0, len(raw), self.dirblk):
+                blk = raw[o:o + self.dirblk]
+                magic = blk[:4]
+                if magic not in (b"XD2B", b"XD2D", b"XDB3", b"XDD3"):
+                    continue
+                end = len(blk)
+                if magic in (b"XD2B", b"XDB3"):
+                    count = be32(blk, end - 8)
+                    end = end - 8 - 8 * count
+                p = hdr
+                while p + 8 <= end:
+                    if be16(blk, p) == 0xFFFF:
+                        ln = be16(blk, p + 2)
+                        p += ln if ln >= 8 else 8
+                        continue
+                    ino, nl = be64(blk, p), blk[p + 8]
+                    name = blk[p + 9:p + 9 + nl]
+                    sz = (8 + 1 + nl + (1 if self.ftype else 0) + 2 + 7) & ~7
+                    p += sz
+                    if name not in (b".", b".."):
+                        out.append((name.decode("utf-8", "replace"), ino))
+        return out
+
+    def walk(self):
+        stack = [(self.rootino, [])]
+        seen = set()
+        while stack:
+            check_stop()
+            ino, comps = stack.pop()
+            if ino in seen:
+                continue
+            seen.add(ino)
+            d = self.inode(ino)
+            if d is None:
+                continue
+            for name, child in self.listdir(d):
+                cd = self.inode(child)
+                if cd is None:
+                    continue
+                mode = be16(cd, 2) & 0o170000
+                if mode == 0o040000:
+                    stack.append((child, comps + [safe_name(name)]))
+                elif mode == 0o100000:
+                    yield comps + [safe_name(name)], child, cd
+
+
+def recover_xfs(src, start, outdir, vi, a, exts, size=None, extra=()):
+    try:
+        fs = XFS(src, start)
+    except ValueError as e:
+        print("  cannot open XFS: %s" % e)
+        return vi, []
+    vi += 1
+    print("\nVolume %d: XFS%s, %s, block %d bytes" % (vi, (" '%s'" % fs.label) if fs.label else "",
+                                                     human(fs.vol_size), fs.bs))
+    files = []
+    for comps, ino, d in fs.walk():
+        files.append(MacFile("Existing", comps, be64(d, 56), fs.mtime(d) or None, "good", "inode %d" % ino,
+                             lambda f, d=d: fs.write_file(d, f)))
+    return vi, [recover_listing(src, files, outdir, vi, a, exts,
+                                counts="%d existing files found (XFS keeps no record of deleted ones)" % len(files))]
+
+
+# ---- putting the layers together
+
+def discover_volumes(sources, quiet=False):
+    """Partitions of every disk given, with RAID arrays assembled and LVM volumes opened.
+    Each entry: {"src", "start", "size", "type", "fs", "boot", "extra"}."""
+    say = (lambda *x: None) if quiet else print
+    vols = []
+    members = {}
+    lvm_pvs = []
+    for s in sources:
+        ps = find_partitions(s)
+        if not ps:
+            ps = [{"start": 0, "size": s.size, "type": "Whole disk", "fs": "unknown", "boot": 0}]
+        for p in ps:
+            p["src"] = s
+            md = md_superblock(s, p["start"], p["size"])
+            if md and md["role"] < 0xFFFE:
+                p["fs"] = "RAID member"
+                members.setdefault(md["uuid"], []).append((md, s, p))
+                continue
+            lv = lvm_label(s, p["start"]) if p["fs"] == "unknown" else None
+            if lv:
+                p["fs"] = "LVM"
+                lvm_pvs.append((SubSource(s, p["start"], p["size"], p["type"]), lv[0], lv[1]))
+                continue
+            if p["fs"] != "unknown" or len(ps) > 1 or p["type"] != "Whole disk":
+                vols.append(p)
+    arrays = []
+    for uuid, lst in members.items():
+        best = {}
+        for md, s, p in lst:
+            if md["role"] not in best or md["events"] > best[md["role"]][0]["events"]:
+                best[md["role"]] = (md, s, p)
+        info = max(best.values(), key=lambda x: x[0]["events"])[0]
+        subs = {}
+        for role, (md, s, p) in best.items():
+            if md["version"] == "0.90":
+                size = md["data_size"] or p["size"]
+            else:
+                size = md["data_size"] or (p["start"] + p["size"] - md["data_offset"])
+            subs[role] = SubSource(s, md["data_offset"], size, p["type"])
+        try:
+            arr = MdArray(info, subs)
+        except ValueError as e:
+            say("RAID array: %s" % e)
+            continue
+        miss = len(arr.missing)
+        say("%s: %d of %d disks present%s" % (arr.label, len(subs), arr.n if arr.level != 0xFFFFFFFF else len(subs),
+                                              "" if arr.usable() else " (too many missing: files will have gaps)"))
+        if miss and arr.usable() and arr.level in (4, 5, 6):
+            say("  the missing disk's data is rebuilt from parity")
+        arrays.append(arr)
+    big = max((a_.size for a_ in arrays), default=0)
+    for arr in arrays:
+        if arr.info["version"] == "0.90" and arr.level == 1 and arr.size < 20 << 30 and big > 4 * arr.size:
+            say("Skipping %s (%s): the NAS operating system, not your files" % (arr.label, human(arr.size)))
+            continue
+        lv = lvm_label(arr, 0)
+        if lv:
+            lvm_pvs.append((arr, lv[0], lv[1]))
+            continue
+        fs, boot = detect_fs(arr, 0, arr.size)
+        vols.append({"src": arr, "start": 0, "size": arr.size, "type": arr.label, "fs": fs, "boot": boot})
+    if lvm_pvs:
+        for lv, msg in lvm_volumes(lvm_pvs):
+            if msg:
+                say(msg)
+            if lv is None:
+                continue
+            fs, boot = detect_fs(lv, 0, lv.size)
+            vols.append({"src": lv, "start": 0, "size": lv.size, "type": lv.label, "fs": fs, "boot": boot})
+    # one entry per multi-disk Btrfs
+    seen_fsid = {}
+    out = []
+    for v in vols:
+        if v["fs"] == "Btrfs":
+            fsid = v["src"].read(v["start"] + 0x10020, 16)
+            if fsid in seen_fsid:
+                seen_fsid[fsid]["extra"].append((v["src"], v["start"]))
+                continue
+            v["extra"] = []
+            seen_fsid[fsid] = v
+        out.append(v)
+    return out
+
+
 EXT_GROUPS = {
     "photos": "jpg,jpeg,png,gif,bmp,heic,heif,tif,tiff,webp,dng,cr2,cr3,nef,arw,orf,rw2,raf,srw,pef,psd",
     "videos": "mp4,mov,avi,mkv,m4v,3gp,wmv,mts,m2ts,mpg,mpeg,webm,flv,vob",
@@ -3347,6 +4592,8 @@ def parse_exts(text):
 
 def cmd_recover(a):
     src = open_source(a.image, a.map)
+    top = src
+    alsos = [open_source(p) for p in (getattr(a, "also", None) or [])]
     os.makedirs(long_path(a.outdir), exist_ok=True)
     RUN["outputs"].append(a.outdir)
     if getattr(a, "select", None):
@@ -3359,7 +4606,7 @@ def cmd_recover(a):
                 else found if found.startswith("FAT") or found in ("APFS", "HFS+", "HFSX") else "ext4")
         vols = [{"start": a.offset, "boot": a.boot_at if a.boot_at is not None else a.offset, "fs": kind}]
     else:
-        parts = find_partitions(src)
+        parts = discover_volumes([src] + alsos)
         vols = []
         ext_parts = []
         for p in parts:
@@ -3367,7 +4614,7 @@ def cmd_recover(a):
                 vols.append(p)
             elif p["fs"].startswith("ext"):
                 ext_parts.append(p)
-            elif p["fs"].startswith(("FAT", "exFAT")) or p["fs"] in ("APFS", "HFS+", "HFSX"):
+            elif p["fs"].startswith(("FAT", "exFAT")) or p["fs"] in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
                 vols.append(p)
             elif p["fs"] in ENCRYPTED_HELP:
                 print("Partition at %d (%s): %s" % (p["start"], human(p["size"]), ENCRYPTED_HELP[p["fs"]]))
@@ -3378,7 +4625,7 @@ def cmd_recover(a):
         mch = []
         for p in ext_parts:
             try:
-                if is_mch(Ext4(src, p["start"])):
+                if is_mch(Ext4(p.get("src", src), p["start"])):
                     mch.append(p)
             except ValueError:
                 pass
@@ -3393,15 +4640,21 @@ def cmd_recover(a):
                 vols.append(v)
                 print("  found NTFS volume at offset %d (%s)" % (v["start"], human(v["size"])))
         if not vols:
-            print("No readable NTFS, FAT, exFAT, ext4, APFS or HFS+ volume found. Use 'carve' (deep scan) to find files by content.")
+            print("No readable NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs or XFS volume found. Use 'carve' (deep scan) to find files by content.")
             sys.exit(3)
     exts = parse_exts(a.ext)
     grand = {"files": 0, "bytes": 0, "failed": 0}
     vn = 0
     for v in vols:
-        if v.get("fs") in ("APFS", "HFS+", "HFSX"):
-            fn = recover_apfs if v["fs"] == "APFS" else recover_hfs
-            vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"))
+        src = v.get("src", top)
+        if v.get("type") and not v["type"].startswith(("No partition", "Whole disk")) and src is not top:
+            print("\n[%s]" % v["type"])
+        if v.get("fs") in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
+            fn = {"APFS": recover_apfs, "Btrfs": recover_btrfs, "XFS": recover_xfs}.get(v["fs"], recover_hfs)
+            if v["fs"] in ("Btrfs", "XFS"):
+                vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"), v.get("extra", ()))
+            else:
+                vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"))
             for sv in svs:
                 grand["files"] += sv.files
                 grand["bytes"] += sv.bytes
@@ -6984,6 +8237,7 @@ def main():
     p.add_argument("image")
     p.add_argument("--map")
     p.add_argument("--deep", action="store_true", help="search the whole image for lost NTFS volumes")
+    p.add_argument("--also", action="append", metavar="DISK", help="another disk of the same NAS or RAID set")
     p.set_defaults(fn=cmd_scan)
 
     p = sp.add_parser("recover", help="rebuild files with names: NTFS (incl. deleted), ext4, WD My Cloud Home")
@@ -7002,8 +8256,10 @@ def main():
     p.add_argument("--resume", action="store_true",
                    help="skip files already recovered by an earlier run (same name and size)")
     p.add_argument("--select", help="text file listing report paths to recover (one per line)")
+    p.add_argument("--also", action="append", metavar="DISK",
+                   help="another disk (or image) of the same NAS or RAID set; repeat for each")
     p.add_argument("--thorough", action="store_true",
-                   help="Mac APFS drives: also read every block for older folder records (finds more deleted "
+                   help="APFS and Btrfs: also read every block for older folder records (finds more deleted "
                         "files and rebuilds badly damaged drives; slow)")
     p.set_defaults(fn=cmd_recover)
 

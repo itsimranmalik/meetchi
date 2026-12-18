@@ -1,0 +1,20 @@
+name: NAS test disks
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  make:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: sudo apt-get update -q && sudo apt-get install -y -q mdadm lvm2 btrfs-progs xfsprogs gdisk zstd
+      - name: Build NAS disks and recover them
+        run: sudo bash tests/nas_build.sh || true
+      - name: Save results to a branch
+        run: |
+          sudo chown -R $USER out
+          git config user.name "ci"; git config user.email "ci@users.noreply.github.com"
+          git checkout --orphan ci-nas-images
+          git rm -rq --cached . ; mkdir -p keep; mv out keep/
+          git add keep; git commit -qm "NAS test disks"; git push -f origin ci-nas-images
