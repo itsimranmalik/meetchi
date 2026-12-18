@@ -75,6 +75,20 @@ if big:
         f.close()
         m["keep"]["Pieces/piece %d.bin" % k] = hs[k].hexdigest()
 
+# LZFSE and zlib compressed copies (afsctool, if installed): a small one stored inline, a big one in the resource fork
+import shutil as _sh
+if _sh.which("afsctool"):
+    for typ in ("LZFSE", "ZLIB"):
+        for label, n in (("small", 3000), ("big", 900_000)):
+            rel = "AppleCompressed/%s %s.txt" % (typ, label)
+            data = (("%s %s line of text that compresses well\n" % (typ, label)).encode() * (n // 30 + 1))[:n]
+            p_ = os.path.join(root, rel)
+            os.makedirs(os.path.dirname(p_), exist_ok=True)
+            open(p_, "wb").write(data)
+            r = subprocess.run(["afsctool", "-c", "-T", typ, p_], capture_output=True, text=True)
+            m["notes"].append("afsctool %s %s: %s %s" % (typ, label, r.returncode, r.stderr.strip()[:80]))
+            m["keep"][rel] = hashlib.sha256(data).hexdigest()
+
 # files to delete
 for i in range(1, 9):
     rel = "ToDelete/old photo %d.jpg" % i

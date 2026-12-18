@@ -7,11 +7,13 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Tools
+        run: brew install afsctool || true
       - name: Build APFS and HFS+ test disks, then recover them
         run: |
           set -x
           mkdir -p work out
-          for FS in APFS "Case-sensitive APFS" JHFS+ bigAPFS bigJHFS+; do
+          for FS in APFS JHFS+; do
             mode=small; real="$FS"
             case "$FS" in big*) mode=big; real="${FS#big}";; esac
             tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')

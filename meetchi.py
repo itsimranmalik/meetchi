@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.14"
+VERSION = "2.0"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -2453,14 +2453,190 @@ def lzvn_decode(src, size):
     return bytes(out[:size])
 
 
-def _lzvn_chunks(rsrc, size):
+# ---- LZFSE (Apple's compression, used for many macOS files)
+
+_L_EXTRA = [0] * 16 + [2, 3, 5, 8]
+_L_BASE = list(range(16)) + [16, 20, 28, 60]
+_M_EXTRA = [0] * 16 + [3, 5, 8, 11]
+_M_BASE = list(range(16)) + [16, 24, 56, 312]
+_D_EXTRA = [b // 4 for b in range(4)] * 0 + [0, 0, 0, 0] + [i // 4 for i in range(4, 64)]
+_D_BASE = [0, 1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 36, 44, 52, 60, 76, 92, 108, 124, 156, 188, 220, 252, 316,
+           380, 444, 508, 636, 764, 892, 1020, 1276, 1532, 1788, 2044, 2556, 3068, 3580, 4092, 5116, 6140, 7164,
+           8188, 10236, 12284, 14332, 16380, 20476, 24572, 28668, 32764, 40956, 49148, 57340, 65532, 81916, 98300,
+           114684, 131068, 163836, 196604, 229372]
+_FREQ_NBITS = [2, 3, 2, 5, 2, 3, 2, 8, 2, 3, 2, 5, 2, 3, 2, 14] * 2
+_FREQ_VALUE = [0, 2, 1, 4, 0, 3, 1, -1, 0, 2, 1, 5, 0, 3, 1, -1, 0, 2, 1, 6, 0, 3, 1, -1, 0, 2, 1, 7, 0, 3, 1, -1]
+_M64 = (1 << 64) - 1
+
+
+def _clz32(x):
+    return 32 - x.bit_length()
+
+
+def _fse_table(nstates, freqs, vbits=None, vbase=None):
+    """Decoder table: per state (symbol or value base, k or total bits, delta, value bits)."""
+    table = []
+    n_clz = _clz32(nstates)
+    total = 0
+    for sym, f in enumerate(freqs):
+        if not f:
+            continue
+        total += f
+        if total > nstates:
+            raise ValueError("bad LZFSE frequency table")
+        k = _clz32(f) - n_clz
+        j0 = ((2 * nstates) >> k) - f
+        vb = vbits[sym] if vbits else 0
+        for j in range(f):
+            if j < j0:
+                table.append((vbase[sym] if vbase else sym, k + vb, ((f + j) << k) - nstates, vb))
+            else:
+                table.append((vbase[sym] if vbase else sym, k - 1 + vb, (j - j0) << (k - 1), vb))
+    if len(table) < nstates:
+        table += [(0, 0, 0, 0)] * (nstates - len(table))
+    return table
+
+
+class _FseIn:
+    """LZFSE's backwards bit reader (64-bit variant)."""
+
+    def __init__(self, buf, start, end, nbits):
+        self.buf, self.start, self.pos = buf, start, end
+        if nbits:
+            self.pos -= 8
+            self.acc = int.from_bytes(buf[self.pos:self.pos + 8], "little")
+            self.n = nbits + 64
+        else:
+            self.pos -= 7
+            self.acc = int.from_bytes(buf[self.pos:self.pos + 7], "little")
+            self.n = 56
+        if self.pos < start or not 56 <= self.n < 64 or self.acc >> self.n:
+            raise ValueError("bad LZFSE stream")
+
+    def flush(self):
+        nbits = (63 - self.n) & ~7
+        nbytes = nbits >> 3
+        self.pos -= nbytes
+        if self.pos < self.start:
+            raise ValueError("LZFSE stream ends early")
+        incoming = int.from_bytes(self.buf[self.pos:self.pos + 8], "little")
+        self.acc = ((self.acc << nbits) | (incoming & ((1 << nbits) - 1))) & _M64
+        self.n += nbits
+
+    def pull(self, n):
+        self.n -= n
+        r = self.acc >> self.n
+        self.acc &= (1 << self.n) - 1
+        return r
+
+
+def lzfse_decode(src, limit=1 << 31):
+    out = bytearray()
+    p = 0
+    while p + 4 <= len(src) and len(out) < limit:
+        magic = src[p:p + 4]
+        if magic == b"bvx$":
+            break
+        if magic == b"bvx-":
+            n = u32(src, p + 4)
+            out += src[p + 8:p + 8 + n]
+            p += 8 + n
+            continue
+        if magic == b"bvxn":
+            n, payload = u32(src, p + 4), u32(src, p + 8)
+            out += lzvn_decode(src[p + 12:p + 12 + payload], n)
+            p += 12 + payload
+            continue
+        if magic != b"bvx2":
+            raise ValueError("unsupported LZFSE block %r" % magic)
+        v0, v1, v2 = u64(src, p + 8), u64(src, p + 16), u64(src, p + 24)
+        f = lambda v, o, n: (v >> o) & ((1 << n) - 1)
+        n_literals, n_lit_payload, n_matches = f(v0, 0, 20), f(v0, 20, 20), f(v0, 40, 20)
+        literal_bits = f(v0, 60, 3) - 7
+        lit_states = [f(v1, 0, 10), f(v1, 10, 10), f(v1, 20, 10), f(v1, 30, 10)]
+        n_lmd_payload, lmd_bits = f(v1, 40, 20), f(v1, 60, 3) - 7
+        header_size = f(v2, 0, 32)
+        l_state, m_state, d_state = f(v2, 32, 10), f(v2, 42, 10), f(v2, 52, 10)
+        freqs = []
+        q, qend = p + 32, p + header_size
+        acc = accn = 0
+        for _ in range(20 + 20 + 64 + 256):
+            while q < qend and accn + 8 <= 32:
+                acc |= src[q] << accn
+                accn += 8
+                q += 1
+            b = acc & 31
+            nb = _FREQ_NBITS[b]
+            v = 8 + ((acc >> 4) & 0xF) if nb == 8 else 24 + ((acc >> 4) & 0x3FF) if nb == 14 else _FREQ_VALUE[b]
+            freqs.append(v if nb <= accn else 0)
+            acc >>= nb
+            accn -= nb
+            if accn < 0:
+                accn, acc = 0, 0
+        l_tab = _fse_table(64, freqs[0:20], _L_EXTRA, _L_BASE)
+        m_tab = _fse_table(64, freqs[20:40], _M_EXTRA, _M_BASE)
+        d_tab = _fse_table(256, freqs[40:104], _D_EXTRA, _D_BASE)
+        lit_tab = _fse_table(1024, freqs[104:360])
+        body = p + header_size
+        # literals, four interleaved states
+        lits = bytearray()
+        inp = _FseIn(src, 0, body + n_lit_payload, literal_bits)
+        st = lit_states[:]
+        for _ in range(0, n_literals, 4):
+            inp.flush()
+            for k in range(4):
+                sym, nb, delta, _vb = lit_tab[st[k]]
+                st[k] = delta + inp.pull(nb)
+                lits.append(sym)
+        # literal / match / distance triples
+        lmd = body + n_lit_payload
+        inp = _FseIn(src, 0, lmd + n_lmd_payload, lmd_bits)
+        li = 0
+        d = 0
+        for _ in range(n_matches):
+            inp.flush()
+            vals = []
+            for tab, which in ((l_tab, 0), (m_tab, 1), (d_tab, 2)):
+                state = (l_state, m_state, d_state)[which]
+                base, total, delta, vb = tab[state]
+                x = inp.pull(total)
+                state = delta + (x >> vb)
+                vals.append(base + (x & ((1 << vb) - 1)))
+                if which == 0:
+                    l_state = state
+                elif which == 1:
+                    m_state = state
+                else:
+                    d_state = state
+            L, M, D = vals
+            if D:
+                d = D
+            out += lits[li:li + L]
+            li += L
+            if M:
+                start = len(out) - d
+                if start < 0:
+                    raise ValueError("bad LZFSE match")
+                if d >= M:
+                    out += out[start:start + M]
+                else:
+                    for k in range(M):
+                        out.append(out[start + k])
+        p = lmd + n_lmd_payload
+    return bytes(out[:limit])
+
+
+def _lzvn_chunks(rsrc, size, lzfse=False):
     count = (size + 65535) // 65536
     offs = [u32(rsrc, 4 * k) for k in range(count + 1)]
     parts = []
     for k in range(count):
         c = rsrc[offs[k]:offs[k + 1]]
         want = min(65536, size - 65536 * k)
-        parts.append(c[1:1 + want] if c[:1] == b"\x06" else lzvn_decode(c, want))
+        if lzfse:
+            parts.append(lzfse_decode(c, want) if c[:3] == b"bvx" else c[1:1 + want] if c[:1] == b"\xff" else c[:want])
+        else:
+            parts.append(c[1:1 + want] if c[:1] == b"\x06" else lzvn_decode(c, want))
     return b"".join(parts)
 
 
@@ -2481,8 +2657,13 @@ def decmpfs_decode(hdr, rsrc_reader):
             data = body[1:] if body[:1] == b"\x06" else lzvn_decode(body, size)
         elif kind == 8:
             data = _lzvn_chunks(rsrc_reader(), size)
+        elif kind == 11:
+            body = hdr[16:]
+            data = lzfse_decode(body, size) if body[:3] == b"bvx" else body[1:1 + size]
+        elif kind == 12:
+            data = _lzvn_chunks(rsrc_reader(), size, lzfse=True)
         else:
-            names = {11: "LZFSE", 12: "LZFSE", 5: "sparse", 9: "raw", 10: "raw"}
+            names = {5: "sparse", 9: "raw", 10: "raw"}
             if kind in (9, 10):          # stored uncompressed, inline or in the resource fork
                 raw = hdr[16:] if kind == 9 else rsrc_reader()
                 if kind == 10:
