@@ -56,7 +56,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "1.11"
+VERSION = "1.12"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -620,8 +620,8 @@ def ntfs_boot_ok(bs):
 
 
 ENCRYPTED_HELP = {
-    "BitLocker": "BitLocker encrypted. Unlock it in Windows (it gets a drive letter), then recover from the "
-                 "drive letter, e.g. \\\\.\\E: (in the window: 'Use a drive letter').",
+    "BitLocker": "BitLocker encrypted and still locked. Give its recovery key or password (--recovery-key, or "
+                 "the window asks), or unlock it in Windows and recover from its drive letter.",
     "LUKS": "Linux LUKS encrypted. Unlock it on Linux (cryptsetup open), then recover from /dev/mapper/NAME.",
 }
 
@@ -4505,6 +4505,228 @@ def recover_xfs(src, start, outdir, vi, a, exts, size=None, extra=()):
                                 counts="%d existing files found (XFS keeps no record of deleted ones)" % len(files))]
 
 
+# ---- BitLocker
+
+BDE_METHODS = {0x8000: ("AES-CBC 128 + diffuser", 16), 0x8001: ("AES-CBC 256 + diffuser", 32),
+               0x8002: ("AES-CBC 128", 16), 0x8003: ("AES-CBC 256", 32),
+               0x8004: ("XTS-AES 128", 32), 0x8005: ("XTS-AES 256", 64)}
+
+
+def bde_entries(data, start=0, end=None):
+    """BitLocker metadata entries: [(entry type, value type, value bytes)]."""
+    end = len(data) if end is None else end
+    out = []
+    p = start
+    while p + 8 <= end:
+        size = u16(data, p)
+        if size < 8 or p + size > end:
+            break
+        out.append((u16(data, p + 2), u16(data, p + 4), data[p + 8:p + size]))
+        p += size
+    return out
+
+
+def bde_recovery_key(text):
+    """The 16-byte key inside a 48-digit recovery password, or None if it isn't one."""
+    digits = re.sub(r"[^0-9]", "", text)
+    if len(digits) != 48:
+        return None
+    out = b""
+    for i in range(8):
+        v = int(digits[6 * i:6 * i + 6])
+        if v % 11 or v // 11 > 0xFFFF:
+            return None
+        out += (v // 11).to_bytes(2, "little")
+    return out
+
+
+def bde_stretch(first_hash, salt):
+    """BitLocker's key stretching: one million rounds of SHA-256 (takes a few seconds)."""
+    import hashlib
+    last = bytes(32)
+    tail = first_hash + salt
+    sha = hashlib.sha256
+    for i in range(0x100000):
+        last = sha(last + tail + i.to_bytes(8, "little")).digest()
+        if not i & 0xFFFF:
+            check_stop()
+    return last
+
+
+def bde_ccm_decrypt(key, value):
+    """AES-CCM encrypted key value: nonce (12), MAC (16), data. Returns the plain data or None."""
+    if len(value) < 28 + 8:
+        return None
+    nonce = value[:12]
+    plain = aes_ctr(key, b"\x02" + nonce + b"\x00\x00\x00", value[12:])
+    data = plain[16:]
+    if len(data) < 8 or u16(data, 0) != len(data) or u16(data, 4) != 1:
+        return None
+    return data
+
+
+def bde_diffuser_decrypt(sector):
+    """The Elephant diffuser used by Windows Vista and 7 (AES-CBC + diffuser methods)."""
+    import array
+    d = array.array("I")
+    d.frombytes(sector)
+    if sys.byteorder == "big":
+        d.byteswap()
+    n = len(d)
+    rot = lambda x, r: ((x << r) | (x >> (32 - r))) & 0xFFFFFFFF if r else x
+    for _ in range(3):                                    # diffuser B
+        for i in range(n):
+            d[i] = (d[i] + (d[(i + 2) % n] ^ rot(d[(i + 5) % n], (0, 10, 0, 25)[i % 4]))) & 0xFFFFFFFF
+    for _ in range(5):                                    # diffuser A
+        for i in range(n):
+            d[i] = (d[i] + (d[(i - 2) % n] ^ rot(d[(i - 5) % n], (9, 0, 13, 0)[i % 4]))) & 0xFFFFFFFF
+    if sys.byteorder == "big":
+        d.byteswap()
+    return d.tobytes()
+
+
+class BitLocker:
+    """A BitLocker (Windows 7 and later) volume: unlocks it and decrypts sectors."""
+
+    def __init__(self, src, start, size):
+        self.src, self.start, self.size = src, start, size
+        hdr = src.read(start, 512)
+        if hdr[3:11] != b"-FVE-FS-":
+            raise ValueError("not a BitLocker volume")
+        self.sector = u16(hdr, 11) or 512
+        self.meta = None
+        for o in (u64(hdr, 0xB0), u64(hdr, 0xB8), u64(hdr, 0xC0)):
+            b = src.read(start + o, 65536) if o else b""
+            if b[:8] == b"-FVE-FS-" and u16(b, 10) == 2:
+                self.meta = b
+                break
+        if self.meta is None:
+            raise ValueError("BitLocker metadata not found (only Windows 7 and later drives are supported)")
+        m = self.meta
+        self.enc_size = u64(m, 16)
+        self.header_sectors = u32(m, 28)
+        self.meta_offsets = [u64(m, 32), u64(m, 40), u64(m, 48)]
+        self.header_backup = u64(m, 56)
+        msize = u32(m, 64)
+        self.method = u32(m, 100) & 0xFFFF
+        self.entries = bde_entries(m, 112, min(64 + msize, len(m)))
+        self.description = ""
+        for et, vt, val in self.entries:
+            if et == 7 and vt == 2:
+                self.description = val.decode("utf-16-le", "replace").rstrip("\0")
+        self.fvek = None
+
+    def protectors(self):
+        out = []
+        for et, vt, val in self.entries:
+            if et == 2 and vt == 8 and len(val) >= 28:
+                out.append((u16(val, 26), bde_entries(val, 28)))
+        return out
+
+    def describe_protectors(self):
+        names = {0x0000: "none (BitLocker is suspended)", 0x0100: "TPM chip", 0x0200: "startup key file",
+                 0x0500: "TPM and PIN", 0x0800: "recovery key", 0x2000: "password"}
+        return [names.get(p, "type 0x%04x" % p) for p, _e in self.protectors()]
+
+    def _unlock_vmk(self, secret):
+        """Volume master key from a recovery key or password (or none at all when BitLocker is suspended)."""
+        import hashlib
+        rk = bde_recovery_key(secret) if secret else None
+        for ptype, props in self.protectors():
+            if ptype == 0x0000:                           # suspended: the key is stored in the clear
+                clear = next((v for et, vt, v in props if vt == 1), None)
+                enc = next((v for et, vt, v in props if vt == 5), None)
+                if clear and enc:
+                    d = bde_ccm_decrypt(clear[4:], enc)
+                    if d:
+                        return d[12:44]
+            if ptype not in (0x0800, 0x2000) or not secret:
+                continue
+            stretch = next((v for et, vt, v in props if vt == 3), None)
+            enc = next((v for et, vt, v in props if vt == 5), None)
+            if not stretch or not enc:
+                continue
+            salt = stretch[4:20]
+            if ptype == 0x0800:
+                if rk is None:
+                    continue
+                first = hashlib.sha256(rk).digest()
+            else:
+                first = hashlib.sha256(hashlib.sha256(secret.encode("utf-16-le")).digest()).digest()
+            key = bde_stretch(first, salt)
+            d = bde_ccm_decrypt(key, enc)
+            if d:
+                return d[12:44]
+        return None
+
+    def unlock(self, secret):
+        vmk = self._unlock_vmk(secret)
+        if vmk is None:
+            return False
+        for et, vt, val in self.entries:
+            if et == 3 and vt == 5:
+                d = bde_ccm_decrypt(vmk, val)
+                if d:
+                    self.method = u16(d, 8) or self.method
+                    keylen = BDE_METHODS.get(self.method, ("", 16))[1]
+                    k = d[12:]
+                    self.fvek = k[:keylen]
+                    self.tweak = k[32:32 + keylen] if self.method in (0x8000, 0x8001) else None
+                    return True
+        return False
+
+    def decrypt_sector(self, data, off):
+        """Decrypt one sector that is stored at byte offset `off` of the volume."""
+        m = self.method
+        if m in (0x8004, 0x8005):
+            return aes_xts_decrypt(self.fvek, (off // self.sector).to_bytes(16, "little"), data)
+        iv = aes_ecb_encrypt(self.fvek, off.to_bytes(16, "little"))
+        plain = aes_cbc_decrypt(self.fvek, iv, data)
+        if m in (0x8000, 0x8001):
+            plain = bde_diffuser_decrypt(plain)
+            sk = aes_ecb_encrypt(self.tweak, off.to_bytes(16, "little")) + \
+                aes_ecb_encrypt(self.tweak, off.to_bytes(15, "little") + b"\x80")
+            plain = _xor(plain, (sk * (len(plain) // 32 + 1))[:len(plain)])
+        return plain
+
+
+class BitLockerSource(MappedSource):
+    """The decrypted contents of an unlocked BitLocker volume, readable like a drive."""
+
+    def __init__(self, bl):
+        MappedSource.__init__(self, bl.size, "BitLocker (%s)" % BDE_METHODS.get(bl.method, ("?",))[0])
+        self.bl = bl
+        self.members = [bl.src]
+        self.sector = bl.sector
+
+    def _sector(self, off):
+        bl = self.bl
+        ss = bl.sector
+        for mo in bl.meta_offsets:                        # the metadata blocks read as zeros
+            if mo and mo <= off < mo + 65536:
+                return bytes(ss)
+        where = off
+        if off < bl.header_sectors * ss:                  # the real boot sectors are kept elsewhere
+            where = bl.header_backup + off
+        raw = bl.src.read(bl.start + where, ss)
+        if where >= bl.enc_size and bl.enc_size:
+            return raw                                    # beyond the encrypted part (still encrypting)
+        if len(raw) < ss:
+            raw += bytes(ss - len(raw))
+        return bl.decrypt_sector(raw, where)
+
+    def pieces(self, off, n):
+        ss = self.bl.sector
+        a = off - off % ss
+        out = []
+        p = a
+        while p < off + n:
+            out.append(self._sector(p))
+            p += ss
+        data = b"".join(out)[off - a:off - a + n]
+        return [(lambda o, k, d=data: d, 0, n)]
+
+
 # ---- lost partitions
 
 LOST_PATTERN = re.compile(
@@ -4690,7 +4912,7 @@ def find_lost_volumes(src, known=()):
 
 # ---- putting the layers together
 
-def discover_volumes(sources, quiet=False, lost=False):
+def discover_volumes(sources, quiet=False, lost=False, unlock=None):
     """Partitions of every disk given, with RAID arrays assembled and LVM volumes opened.
     Each entry: {"src", "start", "size", "type", "fs", "boot", "extra"}."""
     say = (lambda *x: None) if quiet else print
@@ -4708,6 +4930,33 @@ def discover_volumes(sources, quiet=False, lost=False):
             ps = [{"start": 0, "size": s.size, "type": "Whole disk", "fs": "unknown", "boot": 0}]
         for p in ps:
             p["src"] = s
+            if p["fs"] == "BitLocker":
+                try:
+                    bl = BitLocker(s, p["start"], p["size"])
+                except ValueError as e:
+                    say("BitLocker volume at %d: %s" % (p["start"], e))
+                    vols.append(p)
+                    continue
+                say("BitLocker volume at offset %d (%s), unlocks with: %s" % (
+                    p["start"], human(p["size"]), ", ".join(bl.describe_protectors()) or "unknown"))
+                ok = bl.unlock(None)                   # suspended BitLocker needs no key
+                if not ok and unlock is not None:
+                    secret = unlock()
+                    if secret:
+                        say("  checking the key (this takes a few seconds)...")
+                        ok = bl.unlock(secret)
+                        if not ok:
+                            say("  That recovery key or password doesn't unlock this drive.")
+                if ok:
+                    dec = BitLockerSource(bl)
+                    fs, boot = detect_fs(dec, 0, dec.size)
+                    say("  unlocked (%s), contains %s" % (BDE_METHODS.get(bl.method, ("?",))[0], fs))
+                    vols.append({"src": dec, "start": 0, "size": dec.size, "type": dec.label, "fs": fs,
+                                 "boot": boot})
+                else:
+                    RUN["result"]["bitlocker_locked"] = RUN["result"].get("bitlocker_locked", 0) + 1
+                    vols.append(p)
+                continue
             md = md_superblock(s, p["start"], p["size"])
             if md and md["role"] < 0xFFFE:
                 p["fs"] = "RAID member"
@@ -4821,7 +5070,13 @@ def cmd_recover(a):
                 else found if found.startswith("FAT") or found in ("APFS", "HFS+", "HFSX") else "ext4")
         vols = [{"start": a.offset, "boot": a.boot_at if a.boot_at is not None else a.offset, "fs": kind}]
     else:
-        parts = discover_volumes([src] + alsos, lost=getattr(a, "search_lost", False))
+        secret_cache = []
+
+        def unlock():
+            if not secret_cache:
+                secret_cache.append(getattr(a, "recovery_key", None) or get_secret(a, "BitLocker recovery key or password"))
+            return secret_cache[0]
+        parts = discover_volumes([src] + alsos, lost=getattr(a, "search_lost", False), unlock=unlock)
         vols = []
         ext_parts = []
         for p in parts:
@@ -4848,6 +5103,10 @@ def cmd_recover(a):
             print("WD My Cloud Home / SanDisk ibi disk detected (%d system partitions skipped)." % (len(ext_parts) - len(mch)))
             ext_parts = mch
         vols += ext_parts
+        if not vols and RUN["result"].get("bitlocker_locked"):
+            print("The drive is locked with BitLocker. Give its 48-digit recovery key (or BitLocker password) to "
+                  "unlock it: from your Microsoft account (aka.ms/myrecoverykey), a printout, or a saved file.")
+            sys.exit(5)
         if not vols and not getattr(a, "search_lost", False):
             print("No readable partition found. Searching the whole drive for lost partitions...")
             for v in discover_volumes([src] + alsos, lost=True):
@@ -9781,6 +10040,7 @@ def main():
     p.add_argument("--select", help="text file listing report paths to recover (one per line)")
     p.add_argument("--also", action="append", metavar="DISK",
                    help="another disk (or image) of the same NAS or RAID set; repeat for each")
+    p.add_argument("--recovery-key", help="BitLocker recovery key (48 digits) or password; leave it out to be asked")
     p.add_argument("--search-lost", action="store_true",
                    help="also search the whole drive for deleted or overwritten partitions and the old file "
                         "system of a reformatted drive (reads the whole drive)")

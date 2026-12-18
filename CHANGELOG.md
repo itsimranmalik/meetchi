@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.12
+
+* **Encrypted iPhone and iPad backups:** Meetchi now opens backups protected with a password ("Encrypt local backup" in iTunes or Finder). The window asks for the password, and you can try again if it's wrong. From a terminal, Meetchi asks, or use `--password`.
+  * It's the backup password, not the phone's passcode. Checking it takes a few seconds, because Apple makes guessing slow on purpose.
+  * Works with backups from iOS 10.2 onwards.
+* **BitLocker:** Meetchi now unlocks BitLocker drives itself, with the 48-digit recovery key or the BitLocker password, then recovers from them as usual, deleted files included.
+  * The window asks for the key. From a terminal, Meetchi asks, or use `--recovery-key`.
+  * A drive with BitLocker suspended opens without any key.
+  * Works with drives encrypted by Windows 7 to 11: XTS-AES 128/256 and AES-CBC 128/256, plus the AES-CBC "diffuser" mode of Windows Vista and 7.
+* **Passwords and keys stay private:** they are kept in memory only, never saved. When the window hands one to its background worker, it goes through a private one-time file that the worker deletes immediately.
+* **Faster encryption in the apps:** they now include the `cryptography` package for fast AES. The script works without it using its own (slower) AES, and says so.
+* **Tests:**
+  * BitLocker disks in all four Windows 10/11 modes are made on GitHub's Windows machines (`BitLocker test disks` workflow). All 61 files come back exact from each, with both the recovery key and the password.
+  * An encrypted iPhone backup made with an independent AES library also checks out with the separate `iphone_backup_decrypt` tool.
+  * The pure Python AES matches the reference library in 320 checks.
+
 ## 1.11
 
 * **Video repair:** fixes MP4 and MOV videos that won't play because their index is missing. This happens when a recording is cut off by a flat battery or a full card, or when the deep scan finds a video whose index was elsewhere on the drive.

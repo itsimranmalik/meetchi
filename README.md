@@ -23,6 +23,7 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 | Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, camera RAW (CR2, CR3, NEF, ARW, DNG, ORF, PEF, SRW, RAF), MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
 | Deleted partitions, wiped partition tables, reformatted drives | The lost partition search reads the whole drive for any file system Meetchi knows. It rebuilds it from whatever copy of its header survives, so a drive quick-formatted from one file system to another often still gives back its old files with names. |
 | Videos that won't play | "Repair a video" rebuilds the missing index of an MP4 or MOV, for example a recording cut off by a flat battery, using a video that plays from the same phone or camera. H.264 and H.265, with AAC or PCM sound. |
+| Encrypted drives and backups | BitLocker drives open with their 48-digit recovery key or password (or no key, if BitLocker is suspended). Encrypted iPhone backups open with the backup password. The window asks for them and never saves them. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
 
 ## iPhone and iPad backups
@@ -169,6 +170,7 @@ python meetchi.py health  DEVICE            drive health in plain words
 python meetchi.py recover DISK1 OUTDIR --also DISK2 --also DISK3    a NAS or RAID set
 python meetchi.py recover DISK OUTDIR --search-lost   also look for deleted partitions and reformatted file systems
 python meetchi.py repair-video BROKEN.mp4 GOOD.mp4 FIXED.mp4   rebuild a video that won't play
+python meetchi.py recover DISK OUTDIR --recovery-key 123456-...  unlock a BitLocker drive (or leave it out to be asked)
 python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 
@@ -213,6 +215,8 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`
 * Carving, and naming carved files from their dates, cameras, titles and tags, including real camera RAW samples
 * Video repair (`tests/video_repair_test.sh`, needs ffmpeg with libx264 and libx265)
+* BitLocker disks in all four Windows 10/11 modes, made on GitHub's Windows machines (`BitLocker test disks` workflow, `tests/bitlocker_verify.py`)
+* An encrypted iPhone backup (`tests/ios_encrypted_build.py`), also checked with the separate `iphone_backup_decrypt` tool
 
 They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs, exfat-fuse, ffmpeg, Pillow, python-docx, openpyxl, reportlab and py7zr. They are scripts rather than a pytest suite, and they write their files under `/tmp`.
 
@@ -220,7 +224,7 @@ They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs
 
 * NAS: LVM thin volumes, ZFS (TrueNAS) and Btrfs's own RAID 5/6 across several disks aren't supported yet. RAID 6 with two disks missing can't be rebuilt.
 * Zstandard compressed Btrfs files need the Meetchi app, Python 3.14, or the `zstandard` package when running the script.
-* FileVault encrypted Mac volumes can't be read. Neither can the internal SSDs of Macs with a T2 or Apple silicon chip, which are encrypted by the hardware.
+* FileVault encrypted Mac volumes can't be read. BitLocker drives from Windows Vista (the first version of BitLocker) and BitLocker To Go on FAT drives from Vista aren't supported. The AES-CBC "diffuser" mode of Vista and 7 is supported but hasn't been tested on a real drive, because current Windows can't create it. Neither can the internal SSDs of Macs with a T2 or Apple silicon chip, which are encrypted by the hardware.
 * Deleted files on APFS: Meetchi finds those that older copies of the drive's index or snapshots still describe. Those copies are reused quickly, so after much use, names may be gone and only the deep scan finds the contents.
 * APFS snapshot reading has not been tested on a real snapshot, because they can't be made on GitHub's Mac machines.
 * LZFSE compressed Mac files are listed but not decoded yet.
