@@ -1,0 +1,10 @@
+
+ZFS pool 'rz3': 4 disk(s) found, 1 missing
+
+Volume 1: ZFS file system 'rz3'
+  124 existing files, 6 deleted files found; 130 selected (8.5 MB)
+Recovering      0.0%  0 B/8.5 MB  0 B/s  ETA 00:00:00  empty.txt                                                                                     Recovering    100.0%  8.5 MB/8.5 MB  215.3 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/zfs/r-raidz3-missing/Volume1_report.csv
+
+Recovered 130 files (8.5 MB) into /tmp/zfs/r-raidz3-missing. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

@@ -1,0 +1,69 @@
+  pool: tank
+ state: ONLINE
+config:
+
+	NAME        STATE     READ WRITE CKSUM
+	tank        ONLINE       0     0     0
+	  loop0     ONLINE       0     0     0
+
+errors: No known data errors
+  pool: mir
+ state: ONLINE
+config:
+
+	NAME                 STATE     READ WRITE CKSUM
+	mir                  ONLINE       0     0     0
+	  mirror-0           ONLINE       0     0     0
+	    /tmp/zfs/m1.img  ONLINE       0     0     0
+	    /tmp/zfs/m2.img  ONLINE       0     0     0
+
+errors: No known data errors
+  pool: rz1
+ state: ONLINE
+config:
+
+	NAME                  STATE     READ WRITE CKSUM
+	rz1                   ONLINE       0     0     0
+	  raidz1-0            ONLINE       0     0     0
+	    /tmp/zfs/z1a.img  ONLINE       0     0     0
+	    /tmp/zfs/z1b.img  ONLINE       0     0     0
+	    /tmp/zfs/z1c.img  ONLINE       0     0     0
+
+errors: No known data errors
+  pool: rz2
+ state: ONLINE
+config:
+
+	NAME                  STATE     READ WRITE CKSUM
+	rz2                   ONLINE       0     0     0
+	  raidz2-0            ONLINE       0     0     0
+	    /tmp/zfs/z2a.img  ONLINE       0     0     0
+	    /tmp/zfs/z2b.img  ONLINE       0     0     0
+	    /tmp/zfs/z2c.img  ONLINE       0     0     0
+	    /tmp/zfs/z2d.img  ONLINE       0     0     0
+
+errors: No known data errors
+  pool: rz3
+ state: ONLINE
+config:
+
+	NAME                  STATE     READ WRITE CKSUM
+	rz3                   ONLINE       0     0     0
+	  raidz3-0            ONLINE       0     0     0
+	    /tmp/zfs/z3a.img  ONLINE       0     0     0
+	    /tmp/zfs/z3b.img  ONLINE       0     0     0
+	    /tmp/zfs/z3c.img  ONLINE       0     0     0
+	    /tmp/zfs/z3d.img  ONLINE       0     0     0
+	    /tmp/zfs/z3e.img  ONLINE       0     0     0
+
+errors: No known data errors
+  pool: str
+ state: ONLINE
+config:
+
+	NAME               STATE     READ WRITE CKSUM
+	str                ONLINE       0     0     0
+	  /tmp/zfs/s1.img  ONLINE       0     0     0
+	  /tmp/zfs/s2.img  ONLINE       0     0     0
+
+errors: No known data errors

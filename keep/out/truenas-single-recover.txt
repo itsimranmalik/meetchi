@@ -1,0 +1,35 @@
+
+ZFS pool 'tank': 1 disk(s) found
+
+Volume 1: ZFS file system 'tank'
+  124 existing files, 10 deleted files found, 4 more in 1 snapshot(s); 138 selected (9.1 MB)
+Recovering      0.0%  0 B/9.1 MB  0 B/s  ETA 00:00:00  empty.txt                                                                                     Recovering    100.0%  9.1 MB/9.1 MB  181.2 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/zfs/r-truenas-single/Volume1_report.csv
+
+Volume 2: ZFS file system 'tank/compressed-gzip'
+  4 existing files, 0 deleted files found; 4 selected (587.4 KB)
+Recovering     33.2%  195.3 KB/587.4 KB  27.3 MB/s  ETA 00:00:00  doc0.txt                                                                           Recovering    100.0%  587.4 KB/587.4 KB  28.3 MB/s  ETA 00:00:00                                                                                     
+  report: /tmp/zfs/r-truenas-single/Volume2_report.csv
+
+Volume 3: ZFS file system 'tank/compressed-lz4'
+  4 existing files, 0 deleted files found; 4 selected (587.4 KB)
+Recovering     33.2%  195.3 KB/587.4 KB  10.1 MB/s  ETA 00:00:00  doc0.txt                                                                           Recovering    100.0%  587.4 KB/587.4 KB  10.2 MB/s  ETA 00:00:00                                                                                     
+  report: /tmp/zfs/r-truenas-single/Volume3_report.csv
+
+Volume 4: ZFS file system 'tank/compressed-lzjb'
+  4 existing files, 0 deleted files found; 4 selected (587.4 KB)
+Recovering     33.2%  195.3 KB/587.4 KB  10.1 MB/s  ETA 00:00:00  doc0.txt                                                                           Recovering    100.0%  587.4 KB/587.4 KB  10.3 MB/s  ETA 00:00:00                                                                                     
+  report: /tmp/zfs/r-truenas-single/Volume4_report.csv
+
+Volume 5: ZFS file system 'tank/compressed-zle'
+  4 existing files, 0 deleted files found; 4 selected (587.4 KB)
+Recovering     33.2%  195.3 KB/587.4 KB  26.8 MB/s  ETA 00:00:00  doc0.txt                                                                           Recovering    100.0%  587.4 KB/587.4 KB  27.5 MB/s  ETA 00:00:00                                                                                     
+  report: /tmp/zfs/r-truenas-single/Volume5_report.csv
+
+Volume 6: ZFS file system 'tank/compressed-zstd'
+  4 existing files, 0 deleted files found; 4 selected (587.4 KB)
+Recovering     33.2%  195.3 KB/587.4 KB  17.1 MB/s  ETA 00:00:00  doc0.txt                                                                           Recovering    100.0%  587.4 KB/587.4 KB  22.8 MB/s  ETA 00:00:00                                                                                     
+  report: /tmp/zfs/r-truenas-single/Volume6_report.csv
+
+Recovered 158 files (11.9 MB) into /tmp/zfs/r-truenas-single. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

@@ -1,0 +1,4 @@
+Size: 600.0 MB (629145600 bytes)
+
+Partition 1: start 0  size 600.0 MB  No partition table  file system: ZFS
+    pool 'tank', 6 file system(s): tank, tank/compressed-gzip, tank/compressed-lz4, tank/compressed-lzjb, tank/compressed-zle, tank/compressed-zstd

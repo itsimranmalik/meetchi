@@ -1,0 +1,7 @@
+truenas-single: keep 144/144 exact | deleted 6/6 exact | snapshot 4/4 exact
+mirror-one-disk: keep 124/124 exact | deleted 6/6 exact
+raidz1: keep 2628/2628 exact | deleted 6/6 exact
+raidz1-missing: keep 2628/2628 exact | deleted 6/6 exact
+raidz2-missing: keep 124/124 exact | deleted 6/6 exact
+raidz3-missing: keep 124/124 exact | deleted 6/6 exact
+stripe: keep 124/124 exact | deleted 6/6 exact

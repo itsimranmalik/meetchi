@@ -1,0 +1,4 @@
+Size: 300.0 MB (314572800 bytes)
+
+Partition 1: start 0  size 300.0 MB  No partition table  file system: ZFS
+    pool 'str', 1 file system(s): str
