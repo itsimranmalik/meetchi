@@ -489,9 +489,10 @@ def cmd_image(a):
             state["saved"] = time.time()
 
     def stats():
-        return "ok %s  bad %s  pending %s" % (
+        return "ok %s  bad %s  pending %s%s" % (
             human(rmap.total("+")), human(rmap.total("-")),
-            human(rmap.total("?") + rmap.total("*")))
+            human(rmap.total("?") + rmap.total("*")),
+            ("  slow areas skipped %d" % state["slow"]) if state.get("slow") else "")
 
     def try_read(pos, n):
         try:
@@ -499,6 +500,14 @@ def cmd_image(a):
             return data
         except OSError:
             return None
+
+    zero_block = bytes(block)
+
+    def put(off, data):
+        """Write, leaving runs of zeros as holes so the image only takes the space the data needs."""
+        if a.sparse and data == zero_block[:len(data)]:
+            return
+        write(off, data)
 
     def copy_pass(label, st, skipping, reverse=False):
         todo = rmap.ranges(st)
@@ -519,11 +528,20 @@ def cmd_image(a):
                 else:
                     n = min(block, e - pos)
                     p0 = pos
+                t0 = time.time()
                 data = try_read(p0, n)
+                slow = time.time() - t0 > a.slow > 0
                 if data is not None:
-                    write(p0, data)
+                    put(p0, data)
                     rmap.set(p0, p0 + n, "+")
-                    skip = min_skip
+                    if skipping and slow:   # a struggling area: leave the rest of it for later
+                        jump = min(skip, (p0 - s) if reverse else (e - p0 - n))
+                        jump -= jump % sec
+                        n += jump
+                        skip = min(skip * 2, max_skip)
+                        state["slow"] = state.get("slow", 0) + 1
+                    else:
+                        skip = min_skip
                 else:
                     rmap.set(p0, p0 + n, "*")
                     if skipping:      # jump past the bad area, come back later
@@ -554,7 +572,7 @@ def cmd_image(a):
                     if data is not None:
                         break
                 if data is not None:
-                    write(p, data)
+                    put(p, data)
                     rmap.set(p, p + n, "+")
                 else:
                     rmap.set(p, p + n, "-")
@@ -12483,6 +12501,12 @@ def main():
     p.add_argument("--retries", type=int, default=2, help="extra attempts on bad sectors (default 2)")
     p.add_argument("--sector", type=int, default=0, help="sector size (default: detect, else 512)")
     p.add_argument("--block-kib", type=int, default=1024, help="read size in KiB for the first pass (default 1024)")
+    p.add_argument("--slow", type=float, default=5, metavar="SECONDS",
+                   help="in the first pass, skip ahead when a read takes longer than this and come back to the area "
+                        "at the end (default 5; 0 turns it off)")
+    p.add_argument("--sparse", action="store_true",
+                   help="don't write blocks that are all zeros, so the image only uses the space the data needs "
+                        "(the image must be on a drive or NAS that supports sparse files)")
     p.set_defaults(fn=cmd_image)
 
     p = sp.add_parser("health", help="check a drive's health (SMART) and explain it")
