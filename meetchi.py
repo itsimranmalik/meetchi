@@ -505,7 +505,7 @@ def cmd_image(a):
 
     def put(off, data):
         """Write, leaving runs of zeros as holes so the image only takes the space the data needs."""
-        if a.sparse and data == zero_block[:len(data)]:
+        if getattr(a, "sparse", False) and data == zero_block[:len(data)]:
             return
         write(off, data)
 
@@ -530,7 +530,7 @@ def cmd_image(a):
                     p0 = pos
                 t0 = time.time()
                 data = try_read(p0, n)
-                slow = time.time() - t0 > a.slow > 0
+                slow = time.time() - t0 > getattr(a, "slow", 0) > 0
                 if data is not None:
                     put(p0, data)
                     rmap.set(p0, p0 + n, "+")
@@ -1657,6 +1657,8 @@ class Saver:
                 errs = self.src.read_errors if self.src else 0
                 with open(long_path(out), "wb") as f:
                     writer(f)
+                if callable(cond):
+                    cond = cond()
                 if self.src and self.src.read_errors > errs:
                     cond = ("" if cond == "good" else cond + "; ") + \
                         "%d unreadable sectors while copying (zero filled)" % (self.src.read_errors - errs)
@@ -1671,6 +1673,8 @@ class Saver:
             except Exception as e:
                 saved = "FAILED: %s" % e
                 self.failed += 1
+        if callable(cond):
+            cond = cond()
         self.w.writerow(["/".join(comps), size,
                          time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "",
                          cond, saved, src_id])
@@ -1817,6 +1821,12 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
     for ucomps, uno in us_files:
         if uno not in us_used:
             todo.append((["_userStorage"] + [safe_name(c) for c in ucomps], uno, None, "userStorage"))
+    if getattr(a, "priority", False):            # photos, then videos, then documents; newest first
+        def _key(t):
+            comps, no, r, cid = t
+            mt = (r or {}).get("mtime") or 0
+            return (comps is None, priority_rank(comps[-1]) if comps else 9, -mt)
+        todo.sort(key=_key)
     if RUN["select"] is not None:
         sel = RUN["select"]
         unnamed = {k.split("/", 1)[1].rsplit(".", 1)[0] for k in sel if k.startswith("_files_not_in_database/")}
@@ -1853,9 +1863,8 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
             v = r["mtime"]
             mt = v / 1000.0 if v > 1e11 else float(v)
         mt = mt or ino.mtime or None
-        cond = "has unreadable sectors" if fs.damaged(ino) else "good"
-        if r and r.get("size") not in (None, ino.size):
-            cond += "; size differs from database"
+        sz_note = "; size differs from database" if r and r.get("size") not in (None, ino.size) else ""
+        cond = (lambda ino=ino, sz_note=sz_note: ("has unreadable sectors" if fs.damaged(ino) else "good") + sz_note)
         saver.save(comps, ino.size, mt, cond, cid, lambda f, ino=ino: fs.copy(ino, f))
         done += ino.size
         prog.show(done, comps[-1][:40])
@@ -5707,6 +5716,520 @@ def recover_zfs(src, start, outdir, vi, a, exts, size=None, extra=()):
             msg += ", %d more in %d snapshot(s)" % (n_snap, len(snaps))
         out.append(recover_listing(src, files, outdir, vi, a, exts, counts=msg))
     return vi, out
+
+
+# ---- Targeted rescue of a failing drive: read only what is needed, once, into an image
+
+class CachedSource:
+    """Reads through an image file and its map. Areas already rescued come from the image; others are read
+    from the failing drive once (if it is attached), saved into the image and marked in the map. Failed reads
+    are not retried sector by sector (on a failing drive that can take minutes per sector): the area is marked
+    bad and reads as zeros."""
+    UNIT = 64 << 10
+
+    def __init__(self, image, map_path=None, device=None, fetch=True):
+        self.map_path = map_path or image + ".map"
+        self.dev = Source(device) if device else None
+        exists = os.path.exists(self.map_path)
+        if self.dev is not None:
+            size = self.dev.size
+        else:
+            size = os.path.getsize(image) if os.path.exists(image) else 0
+            if exists:
+                with open(self.map_path) as f:
+                    for line in f:
+                        parts = line.split()
+                        if len(parts) == 3 and not line.startswith("#") and parts[2] in "?*-+/":
+                            try:
+                                size = max(size, int(parts[0], 16) + int(parts[1], 16))
+                            except ValueError:
+                                pass
+        self.size = size
+        self.rmap = RescueMap.load(self.map_path, size) if exists else RescueMap(size)
+        if not exists and self.dev is None:
+            self.rmap.set(0, size, "+")             # a plain image with no map: all of it is there
+        self.fd = os.open(image, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+        self.sector, self.device, self.read_errors = 512, False, 0
+        self.fetch = fetch
+        self.fetched = self.failed = 0
+        self.fetch_time = 0.0
+        self.saved = time.time()
+        self.zero = bytes(1 << 20)
+
+    @property
+    def bad(self):
+        return True
+
+    def _img_read(self, off, n):
+        os.lseek(self.fd, off, os.SEEK_SET)
+        out = bytearray()
+        while len(out) < n:
+            b = os.read(self.fd, n - len(out))
+            if not b:
+                break
+            out += b
+        return bytes(out) + bytes(n - len(out))
+
+    def _img_write(self, off, data):
+        if data == self.zero[:len(data)]:
+            return                                  # leave a hole
+        os.lseek(self.fd, off, os.SEEK_SET)
+        os.write(self.fd, data)
+
+    def _get(self, s, e):
+        """Make [s, e) available, fetching unrescued parts from the drive."""
+        if self.dev is None or not self.fetch:
+            return
+        pos = s
+        while pos < e:
+            B = self.rmap.blocks
+            _bs, be, st = B[self.rmap._find(pos)]
+            seg_e = min(be, e)
+            if st in ("?", "*"):
+                p = pos
+                while p < seg_e:
+                    k = min(seg_e - p, 1 << 20)
+                    t0 = time.time()
+                    try:
+                        data = self.dev._read_exact(p, k)
+                        self._img_write(p, data)
+                        self.rmap.set(p, p + k, "+")
+                        self.fetched += k
+                    except OSError:
+                        self.rmap.set(p, p + k, "-")
+                        self.failed += k
+                    self.fetch_time += time.time() - t0
+                    p += k
+                self.checkpoint()
+            pos = seg_e
+
+    def read(self, off, n):
+        if off < 0:
+            n += off
+            off = 0
+        if n <= 0 or off >= self.size:
+            return b""
+        n = min(n, self.size - off)
+        a = off - off % self.UNIT
+        e = min(-(-(off + n) // self.UNIT) * self.UNIT, self.size)
+        self._get(a, e)
+        return self._img_read(off, n)
+
+    def status(self, off, n):
+        """Set of map states covering [off, off+n)."""
+        out = set()
+        B = self.rmap.blocks
+        i = self.rmap._find(off)
+        while i < len(B) and B[i][0] < off + n:
+            out.add(B[i][2])
+            i += 1
+        return out
+
+    def damaged(self, off, n):
+        return self.status(off, n) != {"+"}
+
+    def checkpoint(self, force=False):
+        if force or time.time() - self.saved > 30:
+            self.rmap.save(self.map_path)
+            self.saved = time.time()
+
+    def close(self):
+        self.checkpoint(True)
+        os.close(self.fd)
+
+    def summary(self):
+        speed = self.fetched / self.fetch_time if self.fetch_time else 0
+        return "read from the drive this run: %s (%s/s), unreadable: %s; in the image so far: %s" % (
+            human(self.fetched), human(speed), human(self.failed), human(self.rmap.total("+")))
+
+
+def _old_inode_ok(raw):
+    """True if raw looks like a live inode record of a regular file or folder that uses extents."""
+    if len(raw) < 128:
+        return False
+    mode = u16(raw, 0) & 0xF000
+    if mode not in (0x8000, 0x4000) or u32(raw, 20) or not 0 < u16(raw, 26) < 65000:
+        return False
+    if not u32(raw, 32) & 0x80000 or u16(raw, 40) != 0xF30A:
+        return False
+    return u16(raw, 42) <= 4 and u16(raw, 46) <= 5
+
+
+def rescue_find_volume(cs, offset=None):
+    """(start, Ext4) of the data volume: the given offset, or the biggest ext4 partition."""
+    if offset is not None:
+        return offset, Ext4(cs, offset)
+    best = None
+    for p in find_partitions(cs):
+        fs_name, _ = detect_fs(cs, p["start"], p["size"])
+        if fs_name.startswith("ext") and (best is None or p["size"] > best["size"]):
+            best = p
+    if best is None:
+        raise ValueError("no ext4 volume found")
+    return best["start"], Ext4(cs, best["start"])
+
+
+def rescue_records(cs, fs, P):
+    """Step 1: read the old file tables, stopping in each table where the records run out."""
+    n = len(fs.itab)
+    tbl = fs.ipg * fs.isz
+    ch = 64 << 10
+    found = [0, 0]
+    t0 = time.time()
+    for g in range(n):
+        base = P + fs.itab[g] * fs.bs
+        for off in range(0, tbl, ch):
+            if cs.status(base + off, ch) == {"-"}:
+                break
+            b = cs.read(base + off, ch)
+            if not any(b):
+                break
+            for i in range(0, len(b), fs.isz):
+                if _old_inode_ok(b[i:i + 128]):
+                    found[0 if u16(b, i) & 0xF000 == 0x8000 else 1] += 1
+        if time.time() - t0 > 1 or g == n - 1:
+            el = time.time() - t0
+            eta = el / (g + 1) * (n - g - 1)
+            sys.stdout.write("\r  table %d of %d   %d file records, %d folder records   elapsed %s  left about %s   " % (
+                g + 1, n, found[0], found[1], _hms(el), _hms(eta)))
+            sys.stdout.flush()
+    print()
+    return found
+
+
+def _hms(s):
+    s = int(s)
+    return "%d:%02d:%02d" % (s // 3600, s // 60 % 60, s % 60)
+
+
+def rescue_scan_tables(cs, fs, P):
+    """Every old file and folder record in the rescued tables (reads only what is in the image)."""
+    files, dirs = {}, {}
+    was = cs.fetch
+    cs.fetch = False
+    tbl = fs.ipg * fs.isz
+    ch = 64 << 10
+    for g in range(len(fs.itab)):
+        base = P + fs.itab[g] * fs.bs
+        for off in range(0, tbl, ch):
+            if cs.status(base + off, ch) != {"+"}:
+                break
+            b = cs.read(base + off, ch)
+            if not any(b):
+                break
+            for i in range(0, len(b), fs.isz):
+                raw = b[i:i + fs.isz]
+                if _old_inode_ok(raw):
+                    no = g * fs.ipg + (off + i) // fs.isz + 1
+                    if no < 12:
+                        continue                    # reserved records: the new, empty volume's own
+                    ino = Inode(no, raw)
+                    (dirs if ino.is_dir else files)[no] = ino
+    cs.fetch = was
+    return files, dirs
+
+
+def _dir_entries(fs, ino):
+    """[(name, inode, type)] including '..'."""
+    data = fs.copy(ino, None)
+    out, off = [], 0
+    while off + 8 <= len(data):
+        no, rl, nl = u32(data, off), u16(data, off + 4), data[off + 6]
+        if rl < 8 or off + rl > len(data):
+            off = (off // fs.bs + 1) * fs.bs
+            continue
+        if no and nl:
+            out.append((data[off + 8:off + 8 + nl].decode("utf-8", "replace"), no, data[off + 7]))
+        off += rl
+    return out
+
+
+class OldTree:
+    """The old file system's folders, rebuilt from surviving folder records ('..' links give the parents)."""
+
+    def __init__(self, fs, files, dirs, progress=True):
+        self.fs, self.files, self.dirs = fs, files, dirs
+        self.children = {}
+        self.parent = {}
+        self.name = {}
+        t0 = time.time()
+        for k, (no, ino) in enumerate(sorted(dirs.items())):
+            try:
+                ents = _dir_entries(fs, ino)
+            except (ValueError, IndexError, struct.error):
+                continue
+            kids = []
+            for nm, cno, ft in ents:
+                if nm == "..":
+                    self.parent[no] = cno
+                elif nm != ".":
+                    kids.append((nm, cno))
+                    self.name.setdefault(cno, (no, nm))
+            self.children[no] = kids
+            if progress and time.time() - t0 > 1:
+                sys.stdout.write("\r  reading folders: %d of %d   " % (k + 1, len(dirs)))
+                sys.stdout.flush()
+                t0 = time.time()
+        if progress:
+            print("\r  folders read: %d                " % len(dirs))
+
+    def path(self, no):
+        comps, cur, seen = [], no, set()
+        while cur not in seen and len(comps) < 64:
+            seen.add(cur)
+            if cur in self.name:
+                p, nm = self.name[cur]
+                comps.append(safe_name(nm))
+                if p == 2:
+                    break
+                cur = p
+            else:
+                if cur != no or cur in self.dirs:
+                    comps.append(self.guess_name(cur))
+                break
+        return list(reversed(comps))
+
+    def guess_name(self, no):
+        kids = dict(self.children.get(no, ()))
+        if "data" in kids and dict(self.children.get(kids["data"], ())).get("db"):
+            return "restsdk"
+        return "folder_%d" % no
+
+    def find(self, name):
+        """Folders that contain an entry called name."""
+        return [d for d, kids in self.children.items() if any(n == name for n, _ in kids)]
+
+    def mch(self):
+        """(db folder, files folder) of a My Cloud Home, if their records survived."""
+        dbs = self.find("index.db")
+        db = files = None
+        best = -1
+        for d in dbs:
+            no = dict(self.children[d])["index.db"]
+            ino = self.files.get(no) or self.fs.inode(no)
+            sz = ino.size if ino is not None else 0
+            if sz > best:
+                db, best = d, sz
+        if db is not None:
+            data = self.parent.get(db)
+            files = dict(self.children.get(data, ())).get("files")
+        if files is None:                          # the files folder: one-character subfolders
+            for d, kids in self.children.items():
+                one = [k for n, k in kids if len(n) == 1 and k in self.dirs]
+                if len(one) >= 8 and len(one) >= len(kids) * 0.8:
+                    files = d
+                    break
+        return db, files
+
+
+PRIORITY_EXTS = [
+    {"jpg", "jpeg", "heic", "heif", "png", "dng", "cr2", "cr3", "nef", "arw", "raf", "rw2", "orf", "gif", "webp",
+     "tif", "tiff", "bmp"},
+    {"mp4", "mov", "m4v", "3gp", "avi", "mkv", "mts", "m2ts", "wmv", "mpg", "mpeg", "webm"},
+    {"pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "txt", "odt", "ods", "rtf", "csv", "pages", "numbers",
+     "key", "zip"},
+]
+
+
+def priority_rank(name):
+    ext = os.path.splitext(name or "")[1].lower().lstrip(".")
+    for i, s in enumerate(PRIORITY_EXTS):
+        if ext in s:
+            return i
+    return len(PRIORITY_EXTS)
+
+
+class _FileView:
+    """Read an ext4 file by offset (for reading the details stored inside it)."""
+
+    def __init__(self, fs, ino):
+        self.fs, self.ino = fs, ino
+        self.ext = fs.extents(ino)
+        self.size = ino.size
+
+    def read(self, off, n):
+        out = bytearray()
+        end = min(off + n, self.size)
+        bs = self.fs.bs
+        pos = off
+        for lb, pb, cnt, un in self.ext:
+            s, e = lb * bs, (lb + cnt) * bs
+            if e <= pos or s >= end:
+                continue
+            if s > pos:
+                out += bytes(s - pos)
+                pos = s
+            k = min(e, end) - pos
+            out += bytes(k) if un else self.fs.src.read(self.fs.start + pb * bs + (pos - s), k)
+            pos += k
+        if pos < end:
+            out += bytes(end - pos)
+        return bytes(out)
+
+    def damaged(self, off, n):
+        return False
+
+
+def _real_ext(name):
+    e = os.path.splitext(name or "")[1].lower().lstrip(".")
+    return e if 1 <= len(e) <= 5 and e.isalnum() and not e.isdigit() else ""
+
+
+def rescue_sniff(fs, tree, files, progress=True):
+    """{inode: type} from each file's stored name, or from its first bytes."""
+    out = {}
+    t0 = time.time()
+    for k, (no, ino) in enumerate(files.items()):
+        e = _real_ext(tree.name.get(no, (0, ""))[1])
+        if not e:
+            try:
+                e = guess_ext(fs.copy(ino, None, limit=4096)) if ino.size else "empty"
+            except (ValueError, IndexError, struct.error):
+                e = "bin"
+        out[no] = e
+        if progress and time.time() - t0 > 1:
+            sys.stdout.write("\r  checking file types: %d of %d   " % (k + 1, len(files)))
+            sys.stdout.flush()
+            t0 = time.time()
+    if progress:
+        print("\r  file types checked: %d                 " % len(files))
+    return out
+
+
+def rescue_save_by_type(cs, fs, tree, files, types, outdir, a, exts):
+    """Files without their real names: kept names where the old folders still give them, otherwise sorted by
+    type and named from the date stored inside (photos and videos)."""
+    saver = Saver(os.path.join(outdir, "Rescued"), os.path.join(outdir, "Rescued_report.csv"), a.list_only, cs, True)
+    todo = [(no, ino) for no, ino in files.items() if ino.size and (exts is None or types[no] in exts)]
+    todo.sort(key=lambda t: (priority_rank("x." + types[t[0]]), -t[1].mtime, t[0]))
+    total = sum(i.size for _, i in todo)
+    print("  to rescue: %d files (%s), photos first, then videos, then documents" % (len(todo), human(total)))
+    prog = Progress("Rescuing     ", total or 1)
+    done = 0
+    for no, ino in todo:
+        ext = types[no]
+        nm = tree.name.get(no, (0, ""))[1]
+        if _real_ext(nm):
+            comps = tree.path(no)
+        else:
+            meta = {}
+            if not a.list_only and priority_rank("x." + ext) <= 1:
+                try:
+                    meta = file_metadata(_FileView(fs, ino), 0, ino.size, ext)
+                except Exception:
+                    meta = {}
+            folders, name, _why = smart_path(ext, meta, no)
+            if not _why and priority_rank("x." + ext) <= 1 and ino.mtime:
+                lt = time.localtime(ino.mtime)
+                folders = [folders[0], "%04d" % lt.tm_year, "%04d-%02d" % (lt.tm_year, lt.tm_mon)]
+                name = time.strftime("%Y-%m-%d %H.%M.%S", lt) + " (file date)." + ext
+            comps = folders + [name]
+        cond = (lambda ino=ino: "has unreadable parts" if fs.damaged(ino) else "good")
+        saver.save(comps, ino.size, ino.mtime or None, cond, "inode %d" % no, lambda f, ino=ino: fs.copy(ino, f))
+        done += ino.size
+        prog.show(done, comps[-1][:40])
+    prog.show(done, "", force=True)
+    prog.done()
+    saver.close()
+    print("  report: %s" % os.path.join(outdir, "Rescued_report.csv"))
+
+
+class _OldFS:
+    """An Ext4 whose walk() and lookup() follow the rebuilt old folders, for recover_mch."""
+
+    def __init__(self, fs, tree):
+        self._fs, self.tree = fs, tree
+
+    def __getattr__(self, k):
+        return getattr(self._fs, k)
+
+    def lookup(self, path, start=2):
+        return None
+
+    def walk(self, start=2, prefix=()):
+        stack, seen = [(start, list(prefix))], set()
+        while stack:
+            no, comps = stack.pop()
+            if no in seen:
+                continue
+            seen.add(no)
+            for nm, cno in self.tree.children.get(no, ()):
+                if cno in self.tree.dirs:
+                    stack.append((cno, comps + [nm]))
+                elif cno in self.tree.files:
+                    yield comps + [nm], cno
+
+
+def cmd_rescue(a):
+    if a.drive and a.drive.lower() in ("-", "none"):
+        a.drive = None
+    cs = CachedSource(a.image, a.map, a.drive)
+    if a.drive:
+        print("Drive : %s\nImage : %s\nMap   : %s" % (a.drive, a.image, cs.map_path))
+        print("Everything read is kept in the image, so no part of the drive is read twice.")
+        print("Press Ctrl+C at any time; run the same command again to carry on.\n")
+    try:
+        P, fs = rescue_find_volume(cs, a.offset)
+        print("Data volume at offset %d: %s, %d file tables" % (P, human(fs.vol_size), len(fs.itab)))
+        if a.step == "records":
+            print("\nStep 1: reading the old file tables (only as far as each one holds records)")
+            f, d = rescue_records(cs, fs, P)
+            print("  found %d file records and %d folder records" % (f, d))
+            print("\nNext: python meetchi.py rescue %s %s --step folders" % (a.drive or "DRIVE", a.image))
+            return
+        files, dirs = rescue_scan_tables(cs, fs, P)
+        print("Old records in the image: %d files (%s), %d folders" % (
+            len(files), human(sum(i.size for i in files.values())), len(dirs)))
+        if not files:
+            print("No old file records yet. Run the 'records' step first.")
+            return
+        tree = OldTree(fs, files, dirs)
+        db, filesdir = tree.mch()
+        print("  My Cloud Home index (index.db): %s" % ("found" if db else "not found"))
+        print("  My Cloud Home files folder:     %s" % ("found" if filesdir else "not found"))
+        if a.step == "folders":
+            if db:
+                ents = dict(tree.children[db])
+                for nm in ("index.db", "index.db-wal"):
+                    if nm in ents:
+                        ino = fs.inode(ents[nm])
+                        print("  reading %s (%s)..." % (nm, human(ino.size)))
+                        fs.copy(ino, _Collector())
+                        print("    %s" % ("complete" if not fs.damaged(ino) else "has unreadable parts"))
+            ranks = [0] * (len(PRIORITY_EXTS) + 1)
+            sizes = [0] * (len(PRIORITY_EXTS) + 1)
+            if not db:
+                print("  The index with the real names didn't survive, so each file's type is read from its first "
+                      "bytes (one small read per file).")
+                types = rescue_sniff(fs, tree, files)
+            for no, ino in files.items():
+                r = priority_rank("x." + types[no]) if not db else priority_rank(tree.name.get(no, (0, ""))[1])
+                ranks[r] += 1
+                sizes[r] += ino.size
+            for lab, k, sz in zip(("photos", "videos", "documents", "other or unknown"), ranks, sizes):
+                print("  %-18s %7d files  %s" % (lab, k, human(sz)))
+            print("\nNext: python meetchi.py rescue %s %s --step files --out FOLDER" % (a.drive or "DRIVE", a.image))
+            return
+        if not a.out:
+            sys.exit("--out FOLDER is needed for the files step")
+        exts = set(x.strip().lower().lstrip(".") for x in a.types.split(",")) if a.types else None
+        a.list_only = getattr(a, "list_only", False)
+        a.contains = None
+        a.priority = True
+        a.resume = True
+        os.makedirs(long_path(a.out), exist_ok=True)
+        ofs = _OldFS(fs, tree)
+        if db and filesdir:
+            recover_mch(cs, ofs, db, filesdir, a.out, a, exts)
+        else:
+            types = rescue_sniff(fs, tree, files)
+            rescue_save_by_type(cs, fs, tree, files, types, a.out, a, exts)
+    except KeyboardInterrupt:
+        RUN["stopped"] = True
+        print("\nStopped. Everything read so far is kept; run the same command to carry on.")
+    finally:
+        print(cs.summary())
+        cs.close()
 
 
 # ---- BitLocker
@@ -12508,6 +13031,21 @@ def main():
                    help="don't write blocks that are all zeros, so the image only uses the space the data needs "
                         "(the image must be on a drive or NAS that supports sparse files)")
     p.set_defaults(fn=cmd_image)
+
+    p = sp.add_parser("rescue", help="targeted rescue of a failing drive: read only the old file records, folders "
+                                     "and files you need, each part once, into an image (ext4, My Cloud Home)")
+    p.add_argument("drive", help="the failing drive, e.g. \\\\.\\PhysicalDrive2, or 'none' to work only "
+                                 "from what is already in the image")
+    p.add_argument("image", help="image file that keeps everything read (can be the one 'image' started)")
+    p.add_argument("--map", help="map file (default: IMAGE.map)")
+    p.add_argument("--step", choices=("records", "folders", "files"), required=True,
+                   help="records: read the old file tables; folders: rebuild folders and read the My Cloud Home "
+                        "index; files: copy files out, photos first, then videos, then documents")
+    p.add_argument("--out", help="folder to save files to (files step)")
+    p.add_argument("--types", help="only these file types, e.g. jpg,heic,mp4")
+    p.add_argument("--list-only", action="store_true", help="files step: only write the report, copy nothing")
+    p.add_argument("--offset", type=int, help="data volume start in bytes (default: the biggest ext4 partition)")
+    p.set_defaults(fn=cmd_rescue)
 
     p = sp.add_parser("health", help="check a drive's health (SMART) and explain it")
     p.add_argument("device")
