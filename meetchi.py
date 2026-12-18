@@ -50,6 +50,7 @@ import bisect
 import csv
 import operator
 import os
+import hashlib
 import re
 import struct
 import subprocess
@@ -654,6 +655,9 @@ def detect_fs(src, off, size):
         return "Btrfs", off
     if src.read(off, 4) == b"XFSB":
         return "XFS", off
+    zl = src.read(off + 16384, 12)
+    if zl[:4] == b"\x01\x01\x00\x00" and zl[4:12] == b"\0\0\0\0\0\0\0\x01" and zfs_label(src, off):
+        return "ZFS", off
     if hfs_find(src, off, size) is not None:
         return ("HFSX" if b"HX" in (src.read(off + 1024, 2), src.read(off + (size or 0) - 1024, 2)) else "HFS+"), off
     if size and size > 1024:                   # damaged NTFS boot sector: try the backup copy
@@ -777,6 +781,14 @@ def cmd_scan(a):
                                                          (": " + ", ".join(sorted(x for x in subs if x)[:8])) if subs else ""))
             except ValueError as e:
                 print("    unreadable: %s" % e)
+        if p["fs"] == "ZFS":
+            try:
+                zp = ZPool([(src_p, p["start"])] + list(p.get("extra", ())))
+                names = [d[0] for d in zp.datasets() if d[3] == "fs"]
+                print("    pool '%s', %d file system(s): %s%s" % (zp.name, len(names), ", ".join(names[:8]),
+                                                              (", %d disk(s) missing" % zp.missing) if zp.missing else ""))
+            except (ValueError, IndexError, struct.error) as e:
+                print("    unreadable: %s" % e)
         if p["boot"] != p["start"]:
             print("    primary boot sector damaged, backup found at offset %d" % p["boot"])
         if p["fs"] in ENCRYPTED_HELP:
@@ -803,7 +815,7 @@ def cmd_scan(a):
             print("\nTo recover from them: python meetchi.py recover \"%s\" OUTDIR --search-lost" % a.image)
         else:
             print("No lost partitions found. Use 'carve' to pull files out by their content.")
-    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS", "Btrfs", "XFS")) for p in parts):
+    elif not any(p["fs"].startswith(("NTFS", "ext", "FAT", "exFAT", "APFS", "HFS", "Btrfs", "XFS", "ZFS")) for p in parts):
         print("\nNo readable volume. Try 'scan --deep', or 'carve'.")
 
 
@@ -4817,6 +4829,856 @@ def recover_xfs(src, start, outdir, vi, a, exts, size=None, extra=()):
                                 counts="%d existing files found (XFS keeps no record of deleted ones)" % len(files))]
 
 
+# ---- ZFS (TrueNAS, FreeNAS, Proxmox, Ubuntu on ZFS)
+
+ZFS_UB_MAGIC = 0x00BAB10C
+ZFS_LABEL = 256 << 10
+ZFS_START = 4 << 20                     # labels and boot area before the first allocatable byte
+
+
+def nvlist_xdr(b, p=0, depth=0):
+    """Decode an XDR packed nvlist (the format of ZFS labels). Returns (dict, next offset)."""
+    p += 8                                  # version, flags
+    out = {}
+    while p + 8 <= len(b):
+        esize, dsize = be32(b, p), be32(b, p + 4)
+        if esize == 0 and dsize == 0:
+            return out, p + 8
+        start = p
+        p += 8
+        ln = be32(b, p)
+        name = b[p + 4:p + 4 + ln].decode("utf-8", "replace")
+        p += 4 + ((ln + 3) & ~3)
+        typ, nel = be32(b, p), be32(b, p + 4)
+        p += 8
+        if typ == 19 and depth < 16:                         # nvlist
+            out[name], p = nvlist_xdr(b, p, depth + 1)
+            continue
+        if typ == 20 and depth < 16:                         # nvlist array
+            arr = []
+            for _ in range(nel):
+                v, p = nvlist_xdr(b, p, depth + 1)
+                arr.append(v)
+            out[name] = arr
+            continue
+        if typ == 9:                                         # string
+            sl = be32(b, p)
+            out[name] = b[p + 4:p + 4 + sl].decode("utf-8", "replace")
+        elif typ in (7, 8, 18):                              # int64, uint64, hrtime
+            out[name] = be64(b, p)
+        elif typ in (2, 3, 4, 5, 6, 21, 22, 23):             # small ints, boolean value
+            out[name] = be32(b, p)
+        elif typ == 16:                                      # uint64 array
+            out[name] = [be64(b, p + 8 * i) for i in range(nel)]
+        elif typ == 1:
+            out[name] = True
+        p = start + esize
+    return out, p
+
+
+def zfs_label(src, off):
+    """The label nvlist of a ZFS disk (or partition) at off, or None."""
+    for lo in (0, ZFS_LABEL):
+        b = src.read(off + lo + 16384, 112 << 10)
+        if b[:4] == b"\x01\x01\x00\x00" and b[4:12] == b"\0\0\0\0\0\0\0\x01":
+            try:
+                nv, _ = nvlist_xdr(b, 4)
+            except (IndexError, struct.error):
+                continue
+            if "pool_guid" in nv and "vdev_tree" in nv:
+                return nv
+    return None
+
+
+def fletcher4(b):
+    n = len(b) // 4
+    a = s2 = s3 = s4 = 0
+    m = (1 << 64) - 1
+    w = struct.unpack_from("<%dI" % n, b)
+    for i in range(0, n, 2048):
+        for x in w[i:i + 2048]:
+            a += x
+            s2 += a
+            s3 += s2
+            s4 += s3
+        a &= m
+        s2 &= m
+        s3 &= m
+        s4 &= m
+    return (a, s2, s3, s4)
+
+
+def fletcher2(b):
+    a0 = a1 = b0 = b1 = 0
+    m = (1 << 64) - 1
+    w = struct.unpack_from("<%dQ" % (len(b) // 8), b)
+    for i in range(0, len(w) - 1, 2):
+        a0 = (a0 + w[i]) & m
+        a1 = (a1 + w[i + 1]) & m
+        b0 = (b0 + a0) & m
+        b1 = (b1 + a1) & m
+    return (a0, a1, b0, b1)
+
+
+def lz4_block(src, limit):
+    """LZ4 block format (no frame), as ZFS uses it."""
+    try:
+        import lz4.block
+        return lz4.block.decompress(src, uncompressed_size=limit)
+    except ImportError:
+        pass
+    except Exception:
+        raise ValueError("bad LZ4 data")
+    out = bytearray()
+    ip, n = 0, len(src)
+    while ip < n:
+        tok = src[ip]
+        ip += 1
+        lit = tok >> 4
+        if lit == 15:
+            while True:
+                x = src[ip]
+                ip += 1
+                lit += x
+                if x != 255:
+                    break
+        out += src[ip:ip + lit]
+        ip += lit
+        if ip >= n or len(out) >= limit:
+            break
+        off = src[ip] | (src[ip + 1] << 8)
+        ip += 2
+        ml = tok & 15
+        if ml == 15:
+            while True:
+                x = src[ip]
+                ip += 1
+                ml += x
+                if x != 255:
+                    break
+        ml += 4
+        if not off or off > len(out):
+            raise ValueError("bad LZ4 match")
+        st = len(out) - off
+        if off >= ml:
+            out += out[st:st + ml]
+        else:
+            for k in range(ml):
+                out.append(out[st + k])
+    return bytes(out[:limit])
+
+
+def lzjb(src, limit):
+    out = bytearray()
+    ip, copymask, copymap = 0, 128, 0
+    while len(out) < limit and ip < len(src):
+        copymask <<= 1
+        if copymask == 256:
+            copymask = 1
+            copymap = src[ip]
+            ip += 1
+        if copymap & copymask:
+            if ip + 1 >= len(src):
+                break
+            ml = (src[ip] >> 2) + 3
+            off = ((src[ip] << 8) | src[ip + 1]) & 0x3FF
+            ip += 2
+            st = len(out) - off
+            if st < 0 or not off:
+                raise ValueError("bad LZJB data")
+            for k in range(ml):
+                out.append(out[st + k])
+        else:
+            out.append(src[ip])
+            ip += 1
+    return bytes(out[:limit])
+
+
+def zle(src, limit, n=64):
+    out = bytearray()
+    ip = 0
+    while ip < len(src) and len(out) < limit:
+        ln = src[ip] + 1
+        ip += 1
+        if ln <= n:
+            out += src[ip:ip + ln]
+            ip += ln
+        else:
+            out += bytes(ln - n)
+    return bytes(out[:limit])
+
+
+def zfs_decompress(comp, data, lsize):
+    if comp in (0, 2, 4) or (comp == 1 and len(data) == lsize):
+        return data[:lsize] + bytes(max(0, lsize - len(data)))
+    if comp in (1, 15):                                  # on (= lz4 on new pools), lz4
+        cl = be32(data, 0)
+        return lz4_block(data[4:4 + cl], lsize)
+    if comp == 3:
+        return lzjb(data, lsize)
+    if 5 <= comp <= 13:
+        return zlib.decompressobj().decompress(data, lsize)
+    if comp == 14:
+        return zle(data, lsize)
+    if comp == 16:
+        z = _zstd_module()
+        if z is None:
+            raise ValueError("this file uses zstd compression; install the 'zstandard' Python package")
+        cl = be32(data, 0)
+        return z.ZstdDecompressor().decompressobj().decompress(data[8:8 + cl])[:lsize]
+    raise ValueError("unknown ZFS compression %d" % comp)
+
+
+class ZBlkptr:
+    __slots__ = ("raw", "dvas", "lsize", "psize", "comp", "embedded", "cksum", "type", "level", "birth", "fill",
+                 "crypt", "hole", "csum")
+
+    def __init__(self, raw):
+        self.raw = raw
+        prop = u64(raw, 48)
+        self.embedded = bool(prop >> 39 & 1)
+        self.crypt = bool(prop >> 61 & 1)
+        self.type = prop >> 48 & 0xFF
+        self.level = prop >> 56 & 0x1F
+        self.birth = u64(raw, 80)
+        self.fill = u64(raw, 88)
+        self.comp = prop >> 32 & 0x7F
+        if self.embedded:
+            self.lsize = (prop & 0x1FFFFFF) + 1
+            self.psize = (prop >> 25 & 0x7F) + 1
+            self.cksum = 0
+            self.dvas = []
+        else:
+            self.lsize = ((prop & 0xFFFF) + 1) << 9
+            self.psize = ((prop >> 16 & 0xFFFF) + 1) << 9
+            self.cksum = prop >> 40 & 0xFF
+            self.dvas = []
+            for i in range(3):
+                w0, w1 = u64(raw, 16 * i), u64(raw, 16 * i + 8)
+                if w0 & 0xFFFFFF:                            # asize
+                    self.dvas.append((w0 >> 32, (w1 & ((1 << 63) - 1)) << 9, bool(w1 >> 63), (w0 & 0xFFFFFF) << 9))
+        self.hole = not self.embedded and not self.dvas
+        self.csum = struct.unpack_from("<4Q", raw, 96)
+
+    def key(self):
+        return self.raw[:48] + self.raw[80:88]
+
+
+class ZVdev:
+    """A top-level vdev: a disk, a mirror or a raidz group, built from its label's vdev_tree."""
+
+    def __init__(self, tree, leaves):
+        self.type = tree.get("type", "disk")
+        self.ashift = tree.get("ashift", 9) or 9
+        self.nparity = tree.get("nparity", 1)
+        kids = sorted(tree.get("children", []), key=lambda c: c.get("id", 0))
+        if self.type in ("disk", "file"):
+            self.kids = [leaves.get(tree.get("guid"))]
+        else:
+            self.kids = [self._leaf(c, leaves) for c in kids]
+        self.missing = sum(1 for k in self.kids if k is None)
+
+    @staticmethod
+    def _leaf(c, leaves):
+        if c.get("type") in ("disk", "file"):
+            return leaves.get(c.get("guid"))
+        # replacing / spare: any child that is present
+        for cc in c.get("children", []):
+            s = ZVdev._leaf(cc, leaves)
+            if s is not None:
+                return s
+        return None
+
+    def read(self, off, size):
+        """Generator of candidate reads (several for a mirror)."""
+        if self.type in ("disk", "file", "mirror", "replacing", "spare"):
+            for k in self.kids:
+                if k is not None:
+                    yield k.read(ZFS_START + off, size)
+            return
+        if self.type == "raidz":
+            yield self._raidz(off, size)
+            return
+        raise ValueError("ZFS %s groups aren't supported yet" % self.type)
+
+    def _raidz(self, offset, size):
+        ash, dcols, npar = self.ashift, len(self.kids), self.nparity
+        unit = 1 << ash
+        b, s = offset >> ash, (size + unit - 1) >> ash
+        f, o = b % dcols, (b // dcols) << ash
+        q, r = divmod(s, dcols - npar)
+        bc = 0 if r == 0 else r + npar
+        acols = bc if q == 0 else dcols
+        cols = []
+        for c in range(acols):
+            col, coff = f + c, o
+            if col >= dcols:
+                col -= dcols
+                coff += unit
+            cols.append([col, coff, ((q + 1) if c < bc else q) << ash])
+        if npar == 1 and offset & (1 << 20) and len(cols) > 1:
+            cols[0][0], cols[1][0] = cols[1][0], cols[0][0]
+            cols[0][1], cols[1][1] = cols[1][1], cols[0][1]
+        data = []
+        lost = None
+        for i, (dev, coff, csz) in enumerate(cols):
+            k = self.kids[dev]
+            if i < npar and i > 0:
+                continue                                    # only P is used for rebuilding
+            if k is None:
+                if i >= npar:
+                    lost = i
+                data.append(None)
+            else:
+                data.append(k.read(ZFS_START + coff, csz))
+        if lost is not None and data[0] is not None:
+            csz = cols[lost][2]
+            acc = int.from_bytes(data[0][:csz], "little")
+            for i in range(npar, len(cols)):
+                if i != lost and data[i] is not None:
+                    acc ^= int.from_bytes(data[i][:csz].ljust(csz, b"\0"), "little")
+            data[lost] = acc.to_bytes(csz, "little")
+        return b"".join(d if d is not None else bytes(cols[i][2]) for i, d in enumerate(data) if i >= npar)
+
+
+class ZPool:
+    def __init__(self, parts):
+        """parts: [(source, partition start)] of disks that may belong to one pool."""
+        labels = []
+        for s, off in parts:
+            nv = zfs_label(s, off)
+            if nv:
+                labels.append((nv, s, off))
+        if not labels:
+            raise ValueError("no ZFS label found")
+        best = max(labels, key=lambda x: x[0].get("txg", 0))[0]
+        self.name = best.get("name", "?")
+        self.guid = best["pool_guid"]
+        leaves = {}
+        trees = {}
+        for nv, s, off in labels:
+            if nv.get("pool_guid") != self.guid:
+                continue
+            size = getattr(s, "size", 0) - off
+            leaves[nv.get("guid")] = SubSource(s, off, size)
+            t = nv.get("vdev_tree", {})
+            if t.get("id", 0) not in trees or nv.get("txg", 0) > trees[t.get("id", 0)][0]:
+                trees[t.get("id", 0)] = (nv.get("txg", 0), t)
+        self.ndisks_seen = len(leaves)
+        self.vdev_children = best.get("vdev_children", len(trees))
+        self.vdevs = {i: ZVdev(t, leaves) for i, (_tx, t) in trees.items()}
+        self.missing = sum(v.missing for v in self.vdevs.values()) + max(0, self.vdev_children - len(trees))
+        self.cache = OrderedDict()
+        self.ubs = self._uberblocks(labels)
+        if not self.ubs:
+            raise ValueError("no uberblock (pool root) found")
+        self.mos = None
+        for ub in self.ubs:
+            try:
+                self.mos = ZObjset(self, self.read_bp(ub["rootbp"]))
+                self.ub = ub
+                self.root_dir = self.mos.zap(1).get("root_dataset")
+                if self.root_dir:
+                    break
+            except (ValueError, IndexError, struct.error):
+                self.mos = None
+        if self.mos is None:
+            raise ValueError("the pool's root is unreadable")
+
+    def _uberblocks(self, labels):
+        found = {}
+        for nv, s, off in labels:
+            if nv.get("pool_guid") != self.guid:
+                continue
+            ash = nv.get("vdev_tree", {}).get("ashift", 9) or 9
+            shift = min(max(ash, 10), 13)
+            size = getattr(s, "size", 0) - off
+            for lo in (0, ZFS_LABEL, size - 2 * ZFS_LABEL, size - ZFS_LABEL):
+                if lo < 0:
+                    continue
+                ring = s.read(off + lo + (128 << 10), 128 << 10)
+                for i in range(0, len(ring) - 168, 1 << shift):
+                    if u64(ring, i) != ZFS_UB_MAGIC:
+                        continue
+                    txg = u64(ring, i + 16)
+                    if txg in found or u64(ring, i + 24) == 0:
+                        continue
+                    found[txg] = {"txg": txg, "time": u64(ring, i + 32), "rootbp": ZBlkptr(ring[i + 40:i + 168])}
+        return [found[t] for t in sorted(found, reverse=True)]
+
+    def _verify(self, bp, data):
+        if bp.cksum == 7:
+            return fletcher4(data) == bp.csum
+        if bp.cksum == 8:
+            h = hashlib.sha256(data).digest()
+            return struct.unpack(">4Q", h) == bp.csum
+        if bp.cksum == 6:
+            return fletcher2(data) == bp.csum
+        return True
+
+    def read_bp(self, bp, verify=True):
+        """The logical contents of a block pointer."""
+        if bp.embedded:
+            r = bp.raw
+            payload = r[0:48] + r[56:80] + r[88:128]
+            return zfs_decompress(bp.comp, payload[:bp.psize], bp.lsize)
+        if bp.hole:
+            return bytes(bp.lsize)
+        if bp.crypt:
+            raise ValueError("this dataset is encrypted (ZFS native encryption isn't supported)")
+        key = bp.key()
+        hit = self.cache.get(key)
+        if hit is not None:
+            self.cache.move_to_end(key)
+            return hit
+        err = "unreadable block"
+        for vdev, off, gang, _asize in bp.dvas:
+            v = self.vdevs.get(vdev)
+            if v is None:
+                continue
+            try:
+                for raw in v.read(off, 512 if gang else bp.psize):
+                    if gang:
+                        data = b"".join(self.read_bp(ZBlkptr(raw[128 * i:128 * i + 128]), verify)
+                                        for i in range(3) if ZBlkptr(raw[128 * i:128 * i + 128]).birth)
+                    else:
+                        data = raw[:bp.psize]
+                        if len(data) < bp.psize:
+                            continue
+                        if verify and not self._verify(bp, data):
+                            err = "checksum mismatch"
+                            continue
+                    out = zfs_decompress(bp.comp, data, bp.lsize)
+                    if bp.lsize <= 1 << 20 and bp.level + (bp.type != 19) > 0:     # cache metadata only
+                        self.cache[key] = out
+                        if len(self.cache) > 4096:
+                            self.cache.popitem(last=False)
+                    return out
+            except (ValueError, zlib.error, IndexError, struct.error) as e:
+                err = str(e)
+        raise ValueError(err)
+
+    def data_ok(self, bp):
+        """True if a data block still matches its checksum (it hasn't been overwritten)."""
+        if bp.embedded or bp.hole:
+            return True
+        for vdev, off, gang, _a in bp.dvas:
+            v = self.vdevs.get(vdev)
+            if v is None or gang:
+                continue
+            try:
+                for raw in v.read(off, bp.psize):
+                    if self._verify(bp, raw[:bp.psize]):
+                        return True
+            except ValueError:
+                pass
+        return False
+
+    def datasets(self, mos=None):
+        """[(name, objset blkptr, dataset obj, kind, guid)] for every file system and snapshot."""
+        mos = mos or self.mos
+        out = []
+        root = mos.zap(1).get("root_dataset")
+        seen = set()
+
+        def walk(dirobj, name, depth):
+            if dirobj in seen or depth > 32:
+                return
+            seen.add(dirobj)
+            dd = mos.dnode(dirobj)
+            bonus = dd.bonus
+            head, child_zap = u64(bonus, 8), u64(bonus, 32)
+            if head:
+                ds = mos.dnode(head).bonus
+                out.append((name, ZBlkptr(ds[128:256]), head, "fs", u64(ds, 112)))
+                snaps = u64(ds, 32)
+                if snaps:
+                    try:
+                        for sn, sobj in sorted(mos.zap(snaps).items()):
+                            sds = mos.dnode(sobj).bonus
+                            out.append((name + "@" + sn, ZBlkptr(sds[128:256]), sobj, "snap", u64(sds, 112)))
+                    except ValueError:
+                        pass
+            if child_zap:
+                try:
+                    kids = mos.zap(child_zap)
+                except ValueError:
+                    kids = {}
+                for cn, cobj in sorted(kids.items()):
+                    if cn.startswith("$"):
+                        continue
+                    try:
+                        walk(cobj, name + "/" + cn, depth + 1)
+                    except (ValueError, IndexError, struct.error):
+                        pass
+        walk(root, self.name, 0)
+        return out
+
+
+class ZDnode:
+    __slots__ = ("os", "raw", "type", "indshift", "nlevels", "bps", "bonustype", "bonus", "blksz", "maxblkid",
+                 "spill", "flags")
+
+    def __init__(self, os_, raw):
+        self.os, self.raw = os_, raw
+        self.type, self.indshift, self.nlevels, nbp = raw[0], raw[1], raw[2], raw[3]
+        self.bonustype, self.flags = raw[4], raw[7]
+        self.blksz = u16(raw, 8) << 9
+        bonuslen = u16(raw, 10)
+        self.maxblkid = u64(raw, 16)
+        self.bps = [ZBlkptr(raw[64 + 128 * i:192 + 128 * i]) for i in range(nbp)]
+        b0 = 64 + 128 * nbp
+        self.bonus = raw[b0:b0 + bonuslen]
+        self.spill = ZBlkptr(raw[len(raw) - 128:]) if self.flags & 4 else None
+
+    def block(self, blkid, verify=True):
+        """Data block blkid (None for a hole)."""
+        bp = self.blkptr(blkid, verify)
+        if bp is None:
+            return None
+        return self.os.pool.read_bp(bp, verify)
+
+    def blkptr(self, blkid, verify=True):
+        if blkid > self.maxblkid and self.nlevels:
+            return None
+        shift = self.indshift - 7
+        lvl = self.nlevels - 1
+        top = blkid >> (shift * lvl) if lvl else blkid
+        if top >= len(self.bps):
+            return None
+        bp = self.bps[top]
+        while lvl > 0:
+            if bp.hole:
+                return None
+            ind = self.os.pool.read_bp(bp, verify)
+            lvl -= 1
+            i = (blkid >> (shift * lvl)) & ((1 << shift) - 1)
+            bp = ZBlkptr(ind[128 * i:128 * i + 128])
+        return None if bp.hole else bp
+
+    def data(self, limit=64 << 20):
+        out = []
+        for i in range(min(self.maxblkid + 1, max(1, limit // max(self.blksz, 512)))):
+            b = self.block(i)
+            out.append(b if b is not None else bytes(self.blksz))
+        return b"".join(out)
+
+
+class ZObjset:
+    def __init__(self, pool, raw):
+        self.pool = pool
+        if len(raw) < 1024:
+            raise ValueError("objset too small")
+        self.meta = ZDnode(self, raw[:512])
+        self.ostype = u64(raw, 704)
+        self.dn_cache = {}
+
+    def dnode(self, obj):
+        hit = self.dn_cache.get(obj)
+        if hit is not None:
+            return hit
+        bs = self.meta.blksz
+        blk, within = divmod(obj * 512, bs)
+        b = self.meta.block(blk)
+        if b is None:
+            raise ValueError("object %d is free" % obj)
+        raw = b[within:within + 512]
+        if not raw or raw[0] == 0:
+            raise ValueError("object %d is free" % obj)
+        extra = raw[12]
+        if extra:
+            raw = b[within:within + 512 * (extra + 1)]
+        dn = ZDnode(self, raw)
+        if len(self.dn_cache) > 20000:
+            self.dn_cache.clear()
+        self.dn_cache[obj] = dn
+        return dn
+
+    def zap(self, obj, raw_values=False):
+        """A ZAP object as {name: value}. Values are u64 unless raw_values (then (intlen, [ints]))."""
+        dn = self.dnode(obj)
+        b0 = dn.block(0)
+        if b0 is None:
+            return {}
+        kind = u64(b0, 0)
+        out = {}
+        if kind == 0x8000000000000003:                       # micro ZAP
+            for p in range(64, len(b0) - 63, 64):
+                name = b0[p + 14:p + 64].split(b"\0")[0]
+                if name:
+                    v = u64(b0, p)
+                    out[name.decode("utf-8", "surrogateescape")] = (8, [v]) if raw_values else v
+            return out
+        if kind != 0x8000000000000001:
+            raise ValueError("not a ZAP object")
+        bs = dn.blksz
+        zt_blk, zt_num, zt_shift = u64(b0, 16), u64(b0, 24), u64(b0, 32)
+        if zt_num == 0:
+            n = 1 << zt_shift
+            ptrs = struct.unpack_from("<%dQ" % n, b0, bs // 2)
+        else:
+            ptrs = []
+            for i in range(zt_num):
+                blk = dn.block(zt_blk + i)
+                if blk is not None:
+                    ptrs.extend(struct.unpack_from("<%dQ" % (len(blk) // 8), blk))
+        nhash = bs // 32
+        c0 = 48 + 2 * nhash
+        nchunks = (bs - c0) // 24
+        for lb in sorted(set(ptrs)):
+            leaf = dn.block(lb)
+            if leaf is None or u64(leaf, 0) != 0x8000000000000000 or u32(leaf, 24) != 0x2AB1EAF:
+                continue
+
+            def arr(chunk, nbytes):
+                buf = bytearray()
+                guard = 0
+                while chunk != 0xFFFF and len(buf) < nbytes and chunk < nchunks and guard < 4096:
+                    p = c0 + 24 * chunk
+                    buf += leaf[p + 1:p + 22]
+                    chunk = u16(leaf, p + 22)
+                    guard += 1
+                return bytes(buf[:nbytes])
+            for c in range(nchunks):
+                p = c0 + 24 * c
+                if leaf[p] != 252:
+                    continue
+                ilen, nchunk, nnum, vchunk, vnum = leaf[p + 1], u16(leaf, p + 4), u16(leaf, p + 6), \
+                    u16(leaf, p + 8), u16(leaf, p + 10)
+                name = arr(nchunk, nnum).rstrip(b"\0").decode("utf-8", "surrogateescape")
+                vb = arr(vchunk, vnum * ilen)
+                ints = [int.from_bytes(vb[i:i + ilen], "big") for i in range(0, len(vb), ilen)] if ilen else []
+                if raw_values:
+                    out[name] = (ilen, ints)
+                elif ints:
+                    out[name] = ints[0]
+        return out
+
+
+class ZPL:
+    """One ZFS file system (dataset or snapshot)."""
+
+    def __init__(self, pool, bp):
+        self.pool = pool
+        self.os = ZObjset(pool, pool.read_bp(bp))
+        if self.os.ostype != 2:
+            raise ValueError("not a file system (a ZFS volume or something else)")
+        master = self.os.zap(1)
+        self.root = master.get("ROOT")
+        if not self.root:
+            raise ValueError("no root folder")
+        self.sa = {}
+        self.layouts = {}
+        sa_master = master.get("SA_ATTRS")
+        if sa_master:
+            m = self.os.zap(sa_master)
+            if m.get("REGISTRY"):
+                for name, v in self.os.zap(m["REGISTRY"]).items():
+                    self.sa[v & 0xFFFF] = (name, v >> 24 & 0xFFFF)
+            if m.get("LAYOUTS"):
+                for k, (ilen, ints) in self.os.zap(m["LAYOUTS"], raw_values=True).items():
+                    try:
+                        self.layouts[int(k)] = ints
+                    except ValueError:
+                        pass
+
+    def attrs(self, dn):
+        """{'size', 'mtime', 'mode', 'parent'} from a file's bonus (system attributes or an old znode)."""
+        b = dn.bonus
+        if dn.bonustype == 17 and len(b) >= 104:              # old znode_phys
+            return {"mtime": u64(b, 16), "mode": u64(b, 72), "size": u64(b, 80), "parent": u64(b, 88)}
+        if dn.bonustype != 44 or len(b) < 8 or u32(b, 0) != 0x2F505A:
+            return {}
+        info = u16(b, 4)
+        layout, hdr = info & 0x3FF, (info >> 10) * 8
+        attrs = self.layouts.get(layout)
+        if attrs is None:
+            return {}
+        out = {}
+        p = hdr
+        li = 0
+        for a_ in attrs:
+            name, ln = self.sa.get(a_, ("?", 0))
+            if ln == 0:
+                ln = u16(b, 6 + 2 * li)
+                li += 1
+            if p + ln > len(b):
+                break
+            if name == "ZPL_SIZE":
+                out["size"] = u64(b, p)
+            elif name == "ZPL_MTIME":
+                out["mtime"] = u64(b, p)
+            elif name == "ZPL_MODE":
+                out["mode"] = u64(b, p)
+            elif name == "ZPL_PARENT":
+                out["parent"] = u64(b, p)
+            p += (ln + 7) & ~7
+        return out
+
+    def listdir(self, obj):
+        try:
+            return {n: v & ((1 << 48) - 1) for n, v in self.os.zap(obj).items()}
+        except (ValueError, IndexError, struct.error):
+            return {}
+
+    def walk(self, limit=10 ** 7):
+        """(path components, object number, dnode, attrs) for every regular file."""
+        stack = [(self.root, [])]
+        seen = {self.root}
+        n = 0
+        while stack and n < limit:
+            obj, path = stack.pop()
+            for name, child in sorted(self.listdir(obj).items()):
+                if child in seen:
+                    continue
+                try:
+                    dn = self.os.dnode(child)
+                except (ValueError, IndexError, struct.error):
+                    continue
+                if dn.type == 20:
+                    seen.add(child)
+                    stack.append((child, path + [safe_name(name)]))
+                elif dn.type == 19:
+                    at = self.attrs(dn)
+                    if (at.get("mode", 0o100000) & 0o170000) == 0o100000:
+                        n += 1
+                        yield path + [safe_name(name)], child, dn, at
+
+    def write_file(self, dn, size, f):
+        left = size
+        bs = dn.blksz or 512
+        i = 0
+        while left > 0:
+            try:
+                b = dn.block(i, verify=False)
+            except ValueError:
+                b = None
+            if b is None:
+                b = bytes(min(bs, left))
+            f.write(b[:left])
+            left -= min(len(b), left)
+            if len(b) == 0:
+                break
+            i += 1
+
+    def condition(self, dn, size):
+        """'good', or how much of an older copy of a file has been overwritten since."""
+        nblk = (size + max(dn.blksz, 512) - 1) // max(dn.blksz, 512)
+        bad = tot = 0
+        for i in range(min(nblk, 4096)):
+            try:
+                bp = dn.blkptr(i)
+            except ValueError:
+                bad += 1
+                tot += 1
+                continue
+            if bp is None:
+                continue
+            tot += 1
+            if not self.pool.data_ok(bp):
+                bad += 1
+        return "good" if not bad else "possibly overwritten %d%%" % (100 * bad // max(tot, 1))
+
+
+def recover_zfs(src, start, outdir, vi, a, exts, size=None, extra=()):
+    try:
+        pool = ZPool([(src, start)] + list(extra))
+    except (ValueError, IndexError, struct.error) as e:
+        print("  cannot open ZFS pool: %s" % e)
+        return vi, []
+    if pool.name in ("boot-pool", "freenas-boot", "bpool") and not getattr(a, "all_pools", False):
+        print("\nSkipping ZFS pool '%s': the NAS operating system, not your files" % pool.name)
+        return vi, []
+    print("\nZFS pool '%s': %d disk(s) found%s" % (
+        pool.name, pool.ndisks_seen, (", %d missing" % pool.missing) if pool.missing else ""))
+    try:
+        sets = pool.datasets()
+    except (ValueError, IndexError, struct.error) as e:
+        print("  the pool's list of file systems is unreadable: %s" % e)
+        return vi, []
+    older_pools = []
+    for ub in pool.ubs[1:]:
+        if ub["txg"] >= pool.ub["txg"]:
+            continue
+        try:
+            mos = ZObjset(pool, pool.read_bp(ub["rootbp"]))
+            older_pools.append(mos)
+        except (ValueError, IndexError, struct.error):
+            continue
+        if len(older_pools) >= 64:
+            break
+    out = []
+    for name, bp, dsobj, kind, guid in sets:
+        if kind != "fs" or "/.system" in name or name.endswith("/ix-applications"):
+            continue
+        try:
+            fs = ZPL(pool, bp)
+        except ValueError as e:
+            if "not a file system" not in str(e):
+                print("  %s: %s" % (name, e))
+            continue
+        vi += 1
+        print("\nVolume %d: ZFS file system '%s'" % (vi, name))
+        base = [safe_name(x) for x in name.split("/")[1:]]       # where it is mounted under the pool
+        files = []
+        live = {}
+        for comps, obj, dn, at in fs.walk():
+            sz = at.get("size", 0)
+            live[obj] = ("/".join(comps), sz)
+            files.append(MacFile("Existing", base + comps, sz, at.get("mtime") or None, "good", "object %d" % obj,
+                                 lambda f, dn=dn, sz=sz: fs.write_file(dn, sz, f)))
+        n_live = len(files)
+        live_paths = set(live.values())
+        # deleted files: still listed in the pool's older states (each transaction leaves one behind)
+        n_del = 0
+        done_bp = {bp.key()}
+        found_old = set()
+        for mos in older_pools:
+            try:
+                ds = mos.dnode(dsobj).bonus
+                obp = ZBlkptr(ds[128:256])
+                if obp.key() in done_bp:
+                    continue
+                done_bp.add(obp.key())
+                ofs = ZPL(pool, obp)
+                for comps, obj, dn, at in ofs.walk():
+                    sz = at.get("size", 0)
+                    key = ("/".join(comps), sz)
+                    if key in live_paths or (obj, key) in found_old or live.get(obj) == key:
+                        continue
+                    if obj in live and live[obj][1] == sz:
+                        continue                          # renamed or moved, still there
+                    found_old.add((obj, key))
+                    cond = ofs.condition(dn, sz)
+                    files.append(MacFile("Deleted", base + comps, sz, at.get("mtime") or None, cond, "object %d" % obj,
+                                         lambda f, ofs=ofs, dn=dn, sz=sz: ofs.write_file(dn, sz, f), True))
+                    n_del += 1
+            except (ValueError, IndexError, struct.error):
+                continue
+        # snapshots: files that are only in a snapshot
+        n_snap = 0
+        snaps = [s for s in sets if s[0].startswith(name + "@")]
+        for sname, sbp, _o, _k, _g in snaps:
+            try:
+                sfs = ZPL(pool, sbp)
+            except ValueError:
+                continue
+            tag = safe_name(sname.split("@", 1)[1])
+            for comps, obj, dn, at in sfs.walk():
+                sz = at.get("size", 0)
+                if ("/".join(comps), sz) in live_paths:
+                    continue
+                files.append(MacFile("Snapshots", [tag] + base + comps, sz, at.get("mtime") or None, "good",
+                                     "snapshot %s object %d" % (tag, obj),
+                                     lambda f, sfs=sfs, dn=dn, sz=sz: sfs.write_file(dn, sz, f), True))
+                n_snap += 1
+        msg = "%d existing files, %d deleted files found" % (n_live, n_del)
+        if snaps:
+            msg += ", %d more in %d snapshot(s)" % (n_snap, len(snaps))
+        out.append(recover_listing(src, files, outdir, vi, a, exts, counts=msg))
+    return vi, out
+
+
 # ---- BitLocker
 
 BDE_METHODS = {0x8000: ("AES-CBC 128 + diffuser", 16), 0x8001: ("AES-CBC 256 + diffuser", 32),
@@ -5325,10 +6187,18 @@ def discover_volumes(sources, quiet=False, lost=False, unlock=None):
                 continue
             fs, boot = detect_fs(lv, 0, lv.size)
             vols.append({"src": lv, "start": 0, "size": lv.size, "type": lv.label, "fs": fs, "boot": boot})
-    # one entry per multi-disk Btrfs
+    # one entry per multi-disk Btrfs or ZFS pool
     seen_fsid = {}
     out = []
     for v in vols:
+        if v["fs"] == "ZFS":
+            nv = zfs_label(v["src"], v["start"]) or {}
+            key = ("zfs", nv.get("pool_guid"))
+            if key in seen_fsid:
+                seen_fsid[key]["extra"].append((v["src"], v["start"]))
+                continue
+            v["extra"] = []
+            seen_fsid[key] = v
         if v["fs"] == "Btrfs":
             fsid = v["src"].read(v["start"] + 0x10020, 16)
             if fsid in seen_fsid:
@@ -5396,7 +6266,7 @@ def cmd_recover(a):
                 vols.append(p)
             elif p["fs"].startswith("ext"):
                 ext_parts.append(p)
-            elif p["fs"].startswith(("FAT", "exFAT")) or p["fs"] in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
+            elif p["fs"].startswith(("FAT", "exFAT")) or p["fs"] in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS", "ZFS"):
                 vols.append(p)
             elif p["fs"] in ENCRYPTED_HELP:
                 print("Partition at %d (%s): %s" % (p["start"], human(p["size"]), ENCRYPTED_HELP[p["fs"]]))
@@ -5424,10 +6294,10 @@ def cmd_recover(a):
             for v in discover_volumes([src] + alsos, lost=True):
                 if v.get("type") == "Lost partition" or v.get("src") is not src:
                     if v["fs"].startswith(("NTFS", "ext", "FAT", "exFAT")) or v["fs"] in (
-                            "APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
+                            "APFS", "HFS+", "HFSX", "Btrfs", "XFS", "ZFS"):
                         vols.append(v)
         if not vols:
-            print("No readable NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs or XFS volume found. Use 'carve' (deep scan) to find files by content.")
+            print("No readable NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs, XFS or ZFS volume found. Use 'carve' (deep scan) to find files by content.")
             sys.exit(3)
     exts = parse_exts(a.ext)
     grand = {"files": 0, "bytes": 0, "failed": 0}
@@ -5438,9 +6308,10 @@ def cmd_recover(a):
             print("\n[%s]" % v["type"])
         if v.get("type") == "Lost partition":
             print("\n[Lost %s partition at offset %d]" % (v["fs"], v["start"]))
-        if v.get("fs") in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS"):
-            fn = {"APFS": recover_apfs, "Btrfs": recover_btrfs, "XFS": recover_xfs}.get(v["fs"], recover_hfs)
-            if v["fs"] in ("Btrfs", "XFS"):
+        if v.get("fs") in ("APFS", "HFS+", "HFSX", "Btrfs", "XFS", "ZFS"):
+            fn = {"APFS": recover_apfs, "Btrfs": recover_btrfs, "XFS": recover_xfs,
+                  "ZFS": recover_zfs}.get(v["fs"], recover_hfs)
+            if v["fs"] in ("Btrfs", "XFS", "ZFS"):
                 vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"), v.get("extra", ()))
             else:
                 vn, svs = fn(src, v["start"], a.outdir, vn, a, exts, v.get("size"))
@@ -11612,7 +12483,7 @@ def main():
     p.add_argument("--also", action="append", metavar="DISK", help="another disk of the same NAS or RAID set")
     p.set_defaults(fn=cmd_scan)
 
-    p = sp.add_parser("recover", help="rebuild files with names: NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs, XFS, "
+    p = sp.add_parser("recover", help="rebuild files with names: NTFS, FAT, exFAT, ext4, APFS, HFS+, Btrfs, XFS, ZFS, "
                                       "RAID and LVM sets, WD My Cloud Home")
     p.add_argument("image")
     p.add_argument("outdir")

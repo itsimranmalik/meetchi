@@ -1,5 +1,5 @@
 """Fill a mounted NAS test volume and write a manifest.
-usage: nas_populate.py MOUNT MANIFEST MODE      MODE: plain | many | shr | btrfs"""
+usage: nas_populate.py MOUNT MANIFEST MODE      MODE: plain | many | shr | btrfs | zfs"""
 import hashlib, json, os, random, subprocess, sys, time
 
 root, manifest, mode = sys.argv[1], sys.argv[2], sys.argv[3]
@@ -35,6 +35,12 @@ def sh(*cmd):
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
+def sync():
+    sh("sync")
+    if mode == "zfs":
+        sh("zpool", "sync")
+
+
 pre = "photo/" if mode == "shr" else ""
 for i in range(120):
     make(pre + "Pictures/%02d/IMG_%04d.jpg" % (i % 12, i), rnd.randint(0, 90000))
@@ -64,6 +70,21 @@ if mode in ("shr", "btrfs"):
         for i in range(3):
             make(pre + "compressed-%s/doc%d.txt" % (alg, i), 200_000 + i * 7, compressible=True)
         make(pre + "compressed-%s/small.txt" % alg, 1500, compressible=True)   # stored inline
+if mode == "zfs":
+    for alg in ("lz4", "zstd", "gzip", "lzjb", "zle"):      # each folder is a dataset with that compression
+        for i in range(3):
+            make("compressed-%s/doc%d.txt" % (alg, i), 200_000 + i * 7, compressible=True)
+        make("compressed-%s/small.txt" % alg, 1500, compressible=True)   # kept inside the block pointer
+    for i in range(4):
+        make("Old/holiday %d.jpg" % i, 60000 + i, where=None)
+    sync()
+    pool = os.path.basename(root.rstrip("/"))
+    r = sh("zfs", "snapshot", pool + "@auto-2026-12-18")
+    print("snapshot:", r.returncode, r.stderr)
+    for i in range(4):
+        rel = "Old/holiday %d.jpg" % i
+        m["snapshot"]["auto-2026-12-18/" + rel] = hashlib.sha256(open(os.path.join(root, rel), "rb").read()).hexdigest()
+        os.remove(os.path.join(root, rel))
 if mode == "shr":
     make("homes/imran/Documents/report.docx", 70000)
     # files that will exist only in a snapshot
@@ -85,11 +106,11 @@ if mode == "shr":
 # deleted files
 for i in range(6):
     make(pre + "ToDelete/old file %d.jpg" % i, rnd.randint(20000, 200000), where="deleted")
-sh("sync")
+sync()
 time.sleep(2)
 for rel in list(m["deleted"]):
     os.remove(os.path.join(root, rel))
-sh("sync")
+sync()
 time.sleep(1)
 json.dump(m, open(manifest, "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print("kept %d deleted %d snapshot-only %d" % (len(m["keep"]), len(m["deleted"]), len(m["snapshot"])))
