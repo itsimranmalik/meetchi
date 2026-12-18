@@ -13,7 +13,7 @@ jobs:
         run: |
           set -x
           mkdir -p work out
-          for FS in APFS JHFS+; do
+          for FS in APFS "Case-sensitive APFS" JHFS+ bigAPFS bigJHFS+; do
             mode=small; real="$FS"
             case "$FS" in big*) mode=big; real="${FS#big}";; esac
             tag=$(echo "$FS" | tr -cd 'A-Za-z+' | tr '+' 'p')
