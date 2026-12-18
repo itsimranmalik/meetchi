@@ -21,8 +21,10 @@ Stages, for those who prefer commands
              FAT12/16/32 and exFAT (USB sticks, SD cards, cameras, external
                drives): including deleted files and folders, long file names.
              ext2/3/4 (Linux, most NAS boxes): all existing files.
-             WD My Cloud Home: files are stored under random IDs; the real
-               names and folders are rebuilt from the device's index.db.
+             WD My Cloud Home and SanDisk ibi: files are stored under random
+               IDs; the real names and folders are rebuilt from index.db.
+  ios-backup  Photos, WhatsApp media and files from an iPhone/iPad backup
+              made by iTunes or Finder, with their real names and dates.
   carve    Signature scan of raw sectors for when the file system is gone
            (JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF,
            DOCX/XLSX/PPTX/ZIP, DOC/XLS/PPT, SQLite, 7z, WEBP). Files are named
@@ -52,7 +54,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.4"
+VERSION = "1.5"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -746,8 +748,8 @@ def cmd_scan(a):
             print("    " + ENCRYPTED_HELP[p["fs"]])
         if p["fs"].startswith("ext"):
             try:
-                if all(mch_layout(Ext4(src, p["start"]))):
-                    print("    WD My Cloud Home data partition (restsdk database and files found)")
+                if is_mch(Ext4(src, p["start"])):
+                    print("    WD My Cloud Home / SanDisk ibi data partition (names will be rebuilt)")
             except ValueError:
                 pass
     if a.deep:
@@ -1602,19 +1604,37 @@ def mch_layout(fs):
     return db, files
 
 
+def mch_userstorage(fs):
+    """Newer SanDisk ibi / My Cloud Home firmware keeps some files under /userStorage."""
+    return fs.lookup("userStorage") or fs.lookup("restsdk/userStorage")
+
+
+def is_mch(fs):
+    db, files = mch_layout(fs)
+    return bool(db and (files or mch_userstorage(fs)))
+
+
 def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
     import sqlite3
-    print("  WD My Cloud Home layout found: rebuilding folders and names from its index.db")
+    print("  WD My Cloud Home / SanDisk ibi layout found: rebuilding folders and names from its index.db")
     # 1. index every content file (named by content ID)
     content = {}
     t0 = time.time()
-    for comps, no in fs.walk(filesdir):
+    for comps, no in (fs.walk(filesdir) if filesdir else ()):
         content[comps[-1]] = no
         if time.time() - t0 > 0.5:
             sys.stdout.write("\r  indexing stored files: %d" % len(content))
             sys.stdout.flush()
             t0 = time.time()
     print("\r  stored files on disk: %d          " % len(content))
+    us_files, us_by_name = [], {}
+    us = mch_userstorage(fs)
+    if us:
+        for comps, no in fs.walk(us):
+            us_files.append((comps, no))
+            us_by_name.setdefault(comps[-1].lower(), []).append((comps, no))
+        print("  files in userStorage: %d" % len(us_files))
+    us_used = set()
     # 2. copy the database (and its write-ahead log, which holds the latest changes)
     dbout = os.path.join(outdir, "_wd_database")
     os.makedirs(long_path(dbout), exist_ok=True)
@@ -1680,6 +1700,16 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
             continue
         no = content.get(cid)
         comps = path_of(r["id"])
+        if no is None and us_by_name and r.get("name"):
+            # newer firmware: file kept under userStorage by its real name; match by name and size
+            for ucomps, uno in us_by_name.get(r["name"].lower(), []):
+                if uno in us_used:
+                    continue
+                ui = fs.inode(uno)
+                if ui is not None and (r.get("size") in (None, ui.size)):
+                    no = uno
+                    us_used.add(uno)
+                    break
         if no is None:
             missing += 1
             saver.w.writerow(["/".join(comps), r.get("size") or "", "", "stored file missing", "", cid])
@@ -1689,6 +1719,9 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
     for cid, no in content.items():
         if cid not in used_content:
             todo.append((None, no, None, cid))
+    for ucomps, uno in us_files:
+        if uno not in us_used:
+            todo.append((["_userStorage"] + [safe_name(c) for c in ucomps], uno, None, "userStorage"))
     if RUN["select"] is not None:
         sel = RUN["select"]
         unnamed = {k.split("/", 1)[1].rsplit(".", 1)[0] for k in sel if k.startswith("_files_not_in_database/")}
@@ -1742,7 +1775,7 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
 
 def recover_ext(src, fs, outdir, vi, a, exts):
     db, files = mch_layout(fs)
-    if db and files:
+    if db and (files or mch_userstorage(fs)):
         return recover_mch(src, fs, db, files, outdir, a, exts)
     saver = Saver(os.path.join(outdir, "Volume%d" % vi), os.path.join(outdir, "Volume%d_report.csv" % vi),
                   a.list_only, src, a.resume)
@@ -2246,12 +2279,12 @@ def cmd_recover(a):
         mch = []
         for p in ext_parts:
             try:
-                if all(mch_layout(Ext4(src, p["start"]))):
+                if is_mch(Ext4(src, p["start"])):
                     mch.append(p)
             except ValueError:
                 pass
         if mch:
-            print("WD My Cloud Home disk detected (%d system partitions skipped)." % (len(ext_parts) - len(mch)))
+            print("WD My Cloud Home / SanDisk ibi disk detected (%d system partitions skipped)." % (len(ext_parts) - len(mch)))
             ext_parts = mch
         vols += ext_parts
         if not vols:
@@ -3169,6 +3202,175 @@ def cmd_carve(a):
 # --------------------------------------------------------------------------
 
 # --------------------------------------------------------------------------
+# iPhone / iPad backups made by iTunes or Finder
+# --------------------------------------------------------------------------
+
+IOS_SKIP_PREFIXES = ("Media/PhotoData/", "Library/Caches/", "Library/Cookies/", "tmp/")
+
+
+def ios_backup_roots():
+    """Folders where iTunes / Finder keep iPhone and iPad backups on this computer."""
+    home = os.path.expanduser("~")
+    cands = [os.path.join(home, "Library", "Application Support", "MobileSync", "Backup"),       # macOS
+             os.path.join(home, "Apple", "MobileSync", "Backup"),                                  # Windows, Store iTunes
+             os.path.join(os.environ.get("APPDATA", ""), "Apple Computer", "MobileSync", "Backup")]  # Windows iTunes
+    return [c for c in cands if c and os.path.isdir(c)]
+
+
+def find_ios_backups(path=None):
+    """Backup folders (each holds Manifest.db) at or under path, or in the usual places."""
+    roots = [path] if path else ios_backup_roots()
+    found = []
+    for r in roots:
+        if os.path.isfile(os.path.join(r, "Manifest.db")) or os.path.isfile(os.path.join(r, "Manifest.plist")):
+            found.append(r)
+            continue
+        try:
+            for n in sorted(os.listdir(r)):
+                p = os.path.join(r, n)
+                if os.path.isfile(os.path.join(p, "Manifest.plist")):
+                    found.append(p)
+        except OSError:
+            pass
+    return found
+
+
+def _ios_friendly(domain, rel):
+    """Readable folder for a file in a backup, e.g. CameraRollDomain -> Photos and videos."""
+    if domain == "CameraRollDomain":
+        if rel.startswith("Media/DCIM/"):
+            return ["Photos and videos"] + rel[len("Media/DCIM/"):].split("/")
+        return ["Photos and videos", "Other"] + rel.split("/")
+    if "whatsapp" in domain.lower():
+        return ["WhatsApp"] + rel.split("/")
+    if domain == "MediaDomain":
+        if rel.startswith("Library/SMS/Attachments/"):
+            return ["Messages attachments"] + rel[len("Library/SMS/Attachments/"):].split("/")
+        if rel.startswith("Media/Recordings/"):
+            return ["Voice memos"] + rel[len("Media/Recordings/"):].split("/")
+        return ["Media"] + rel.split("/")
+    if domain == "HomeDomain":
+        if rel.startswith("Library/SMS/"):
+            return ["Messages"] + rel[len("Library/SMS/"):].split("/")
+        if rel.startswith("Library/Notes/") or rel.startswith("Library/AddressBook/") or \
+                rel.startswith("Library/Calendar/") or rel.startswith("Library/CallHistory"):
+            return ["iPhone data"] + rel[len("Library/"):].split("/")
+        return ["iPhone data", "Home"] + rel.split("/")
+    for prefix, top in (("AppDomainGroup-", "Apps"), ("AppDomainPlugin-", "Apps"), ("AppDomain-", "Apps")):
+        if domain.startswith(prefix):
+            return [top, domain[len(prefix):]] + rel.split("/")
+    return ["System", domain] + rel.split("/")
+
+
+def _ios_file_info(blob):
+    """Size and modification time from a Manifest.db 'file' column (a keyed-archiver plist)."""
+    import plistlib
+    try:
+        pl = plistlib.loads(blob)
+        objs = pl.get("$objects", [])
+        top = pl.get("$top", {}).get("root")
+        idx = top.data if hasattr(top, "data") else 1
+        mb = objs[idx] if idx < len(objs) else objs[1]
+        return mb.get("Size"), mb.get("LastModified")
+    except Exception:
+        return None, None
+
+
+def cmd_ios_backup(a):
+    import plistlib
+    import shutil
+    import sqlite3
+    backups = find_ios_backups(a.backup)
+    if not backups:
+        print("No iPhone or iPad backup found%s." % (" in %s" % a.backup if a.backup else
+                                                       " in the usual places; choose the backup folder"))
+        sys.exit(3)
+    os.makedirs(long_path(a.outdir), exist_ok=True)
+    RUN["outputs"].append(a.outdir)
+    if getattr(a, "select", None):
+        with open(a.select, encoding="utf-8") as f:
+            RUN["select"] = {line.rstrip("\n") for line in f if line.strip()}
+    exts = parse_exts(a.ext)
+    total_files = 0
+    for bi, bdir in enumerate(backups, 1):
+        info = {}
+        for n in ("Info.plist", "Manifest.plist"):
+            try:
+                with open(os.path.join(bdir, n), "rb") as f:
+                    info.update(plistlib.load(f))
+            except Exception:
+                pass
+        name = info.get("Device Name") or info.get("Display Name") or os.path.basename(bdir.rstrip("/\\"))
+        when = info.get("Last Backup Date") or info.get("Date")
+        label = "%s%s" % (name, (" " + when.strftime("%Y-%m-%d")) if hasattr(when, "strftime") else "")
+        print("\nBackup %d: %s (%s, iOS %s)" % (bi, label, info.get("Product Type", "device"),
+                                               info.get("Product Version", "?")))
+        if info.get("IsEncrypted"):
+            print("  This backup is encrypted with a password, so its files can't be read. In iTunes or Finder, "
+                  "untick 'Encrypt local backup' (needs the password) and back up again, then run this.")
+            continue
+        db = os.path.join(bdir, "Manifest.db")
+        if not os.path.isfile(db):
+            print("  No Manifest.db: this is a very old backup format (before iOS 10), which isn't supported.")
+            continue
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3f"), uri=True)
+            rows = con.execute("SELECT fileID, domain, relativePath, flags, file FROM Files WHERE flags = 1").fetchall()
+            con.close()
+        except sqlite3.DatabaseError as e:
+            print("  Can't read Manifest.db (%s). The backup may be encrypted or damaged." % e)
+            continue
+        out_root = os.path.join(a.outdir, safe_name(label))
+        saver = Saver(out_root, os.path.join(a.outdir, "iPhone_backup%d_report.csv" % bi), a.list_only,
+                      None, a.resume)
+        todo = []
+        for fid, domain, rel, flags, blob in rows:
+            if not rel or (not a.include_system and (rel.startswith(IOS_SKIP_PREFIXES) or domain.startswith(
+                    ("SysContainerDomain", "SysSharedContainerDomain", "SystemPreferencesDomain",
+                     "KeychainDomain", "ManagedPreferencesDomain", "DatabaseDomain", "RootDomain",
+                     "WirelessDomain", "KeyboardDomain", "InstallDomain", "HealthDomain")))):
+                continue
+            comps = [safe_name(c) for c in _ios_friendly(domain, rel) if c]
+            if exts is not None and os.path.splitext(comps[-1])[1].lower().lstrip(".") not in exts:
+                continue
+            if a.contains and a.contains.lower() not in "/".join(comps).lower():
+                continue
+            if not selected("/".join(comps)):
+                continue
+            srcp = os.path.join(bdir, fid[:2], fid)
+            if not os.path.isfile(srcp):
+                srcp2 = os.path.join(bdir, fid)                   # some older backups are flat
+                srcp = srcp2 if os.path.isfile(srcp2) else None
+            size, mtime = _ios_file_info(blob)
+            todo.append((comps, srcp, size, mtime, fid))
+        total = sum((os.path.getsize(s) if s else 0) for _, s, _, _, _ in todo)
+        print("  %d files selected (%s)" % (len(todo), human(total)))
+        prog = Progress("Copying      ", total or 1)
+        done = 0
+        for comps, srcp, size, mtime, fid in todo:
+            if srcp is None:
+                saver.w.writerow(["/".join(comps), size or "", "", "missing from the backup folder", "", fid])
+                continue
+            sz = os.path.getsize(srcp)
+            cond = "good" if size in (None, sz) else "size differs from backup record"
+
+            def write(f, srcp=srcp):
+                with open(long_path(srcp), "rb") as s:
+                    shutil.copyfileobj(s, f, 8 * MiB)
+
+            saver.save(comps, sz, mtime, cond, fid, write)
+            done += sz
+            prog.show(done, comps[-1][:40])
+        prog.show(done, "", force=True)
+        prog.done()
+        saver.close()
+        total_files += saver.files
+        print("  report: %s" % os.path.join(a.outdir, "iPhone_backup%d_report.csv" % bi))
+    if not a.list_only:
+        print("\nCopied %d files into %s" % (total_files, a.outdir))
+
+
+# --------------------------------------------------------------------------
 # guided mode
 # --------------------------------------------------------------------------
 
@@ -3323,8 +3525,8 @@ def cmd_wizard(a):
             known += 1
         if p["fs"].startswith("ext"):
             try:
-                if all(mch_layout(Ext4(src, p["start"]))):
-                    print("      WD My Cloud Home data: names and folders will be rebuilt")
+                if is_mch(Ext4(src, p["start"])):
+                    print("      WD My Cloud Home / SanDisk ibi data: names and folders will be rebuilt")
             except ValueError:
                 pass
     if not parts:
@@ -3611,6 +3813,7 @@ class App:
         self.type_vars = {k: tk.BooleanVar(value=(k is None)) for _, k in self.TYPES}
         self.source = None
         self.source_size = 0
+        self.source_kind = "disk"
         self.disk_rows = {}
 
         m = ttk.Frame(root, padding=14)
@@ -3646,6 +3849,7 @@ class App:
         ttk.Button(b1, text="Use an image file instead...", command=self.pick_image_source).pack(side="left", padx=6)
         if IS_WIN:
             ttk.Button(b1, text="Use a drive letter...", command=self.pick_letter).pack(side="left")
+        ttk.Button(b1, text="iPhone/iPad backup...", command=self.pick_ios).pack(side="left", padx=6)
         self.source_label = ttk.Label(b1, text="No drive selected")
         self.source_label.pack(side="left", padx=10)
 
@@ -3727,6 +3931,7 @@ class App:
         sel = self.disks.selection()
         if sel:
             self.source, self.source_size = self.disk_rows[sel[0]]
+            self.source_kind = "disk"
             self.source_label.configure(text="Selected: %s" % self.source)
             desc = self.disks.item(sel[0], "values")[1]
             if "system drive" in desc:
@@ -3735,6 +3940,28 @@ class App:
             if any(k in desc for k in ("SSD", "NVMe")):
                 self.say("Note: this is an SSD. SSDs usually wipe deleted files within moments (TRIM), so "
                          "deleted files are rarely recoverable. Existing files and damaged drives can be.")
+
+    def pick_ios(self):
+        roots = ios_backup_roots()
+        found = find_ios_backups()
+        msg = ""
+        if found:
+            msg = "Backups found on this computer:\n" + "\n".join(found[:5]) + "\n\n"
+        self.mb.showinfo("Meetchi", msg + "Choose the backup folder (or the Backup folder that holds several). "
+                         "It can also be a folder you recovered from another drive."
+                         + ("\n\nOn a Mac, give Meetchi Full Disk Access in System Settings > Privacy & "
+                            "Security if the folder appears empty." if sys.platform == "darwin" else ""),
+                         parent=self.root)
+        p = self.fd.askdirectory(title="iPhone or iPad backup folder", initialdir=roots[0] if roots else None)
+        if not p:
+            return
+        if not find_ios_backups(p):
+            self.mb.showwarning("Meetchi", "No iPhone or iPad backup was found in that folder. A backup folder "
+                                "contains a file called Manifest.plist.", parent=self.root)
+            return
+        self.disks.selection_remove(*self.disks.selection())
+        self.source, self.source_size, self.source_kind = p, 0, "ios"
+        self.source_label.configure(text="iPhone backup: %s" % p)
 
     def pick_letter(self):
         from tkinter import simpledialog
@@ -3745,6 +3972,7 @@ class App:
             self.disks.selection_remove(*self.disks.selection())
             self.source = "\\\\.\\%s:" % letter.strip()[0].upper()
             self.source_size = 0
+            self.source_kind = "disk"
             self.source_label.configure(text="Drive letter: %s" % self.source)
 
     def pick_image_source(self):
@@ -3753,6 +3981,7 @@ class App:
             self.disks.selection_remove(*self.disks.selection())
             self.source = p
             self.source_size = os.path.getsize(p)
+            self.source_kind = "image"
             self.source_label.configure(text="Image: %s" % p)
 
     def pick_dest(self):
@@ -3815,6 +4044,17 @@ class App:
         os.makedirs(dest, exist_ok=True)
         steps = []
         work = src
+        if self.source_kind == "ios":
+            groups = [k for k, v in self.type_vars.items() if k is not None and v.get()]
+            list_only = self.mode.get() == "preview"
+            args = ["ios-backup", src, dest] + (["--ext", ",".join(groups)] if groups else []) + \
+                (["--list-only"] if list_only else ["--resume"])
+            self.work, self.list_only = src, list_only
+            self.queue = [("Reading the iPhone backup" if list_only else "Copying from the iPhone backup",
+                           args, False)]
+            self.open_btn.configure(state="disabled")
+            self.next_step()
+            return
         if self.mode.get() == "image":
             img = self.image_path.get().strip()
             if not img:
@@ -3843,7 +4083,8 @@ class App:
         with open(sel_file, "w", encoding="utf-8") as f:
             f.write("\n".join(keys) + "\n")
         self.list_only = False
-        self.queue = [("Recovering selected files", ["recover", self.work, self.dest.get().strip(),
+        cmd = "ios-backup" if self.source_kind == "ios" else "recover"
+        self.queue = [("Recovering selected files", [cmd, self.work, self.dest.get().strip(),
                                                      "--select", sel_file, "--resume"], is_device(self.work))]
         self.next_step()
 
@@ -3900,7 +4141,7 @@ class App:
                              "cryptsetup, then choose /dev/mapper/NAME as an image file.")
         elif code == 3:
             self.phase.configure(text="No readable file system found.")
-            if self.mb.askyesno("Meetchi", "No readable file system was found on this drive.\n\n"
+            if self.source_kind != "ios" and self.mb.askyesno("Meetchi", "No readable file system was found on this drive.\n\n"
                                 "Run a deep scan? It finds photos, videos and documents by their content, "
                                 "but without their original names."):
                 self.queue = [("Deep scan", ["carve", self.work, os.path.join(dest, "Carved")],
@@ -3912,7 +4153,7 @@ class App:
                 self.say("Close this program, right click it and choose 'Run as administrator'.")
         elif code:
             self.phase.configure(text="Something went wrong (code %s). See the messages below." % code)
-        elif args[0] == "recover" and "--list-only" in args:
+        elif "--list-only" in args:
             self.bar.configure(value=100)
             self.phase.configure(text="Scan finished. Choose the files to recover.")
             Results(self, read_reports(dest))
@@ -4124,6 +4365,17 @@ def main():
                    help="skip files already recovered by an earlier run (same name and size)")
     p.add_argument("--select", help="text file listing report paths to recover (one per line)")
     p.set_defaults(fn=cmd_recover)
+
+    p = sp.add_parser("ios-backup", help="get photos, WhatsApp media and files out of an iPhone/iPad backup")
+    p.add_argument("backup", nargs="?", help="backup folder (default: look in the usual iTunes/Finder places)")
+    p.add_argument("outdir")
+    p.add_argument("--ext", help="only these types, e.g. photos,videos or jpg,heic")
+    p.add_argument("--contains", help="only paths containing this text, e.g. WhatsApp")
+    p.add_argument("--include-system", action="store_true", help="also copy system and cache files")
+    p.add_argument("--list-only", action="store_true")
+    p.add_argument("--resume", action="store_true")
+    p.add_argument("--select")
+    p.set_defaults(fn=cmd_ios_backup)
 
     p = sp.add_parser("carve", help="find files by signature in raw sectors")
     p.add_argument("image")

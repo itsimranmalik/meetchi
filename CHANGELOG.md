@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5
+
+* iPhone and iPad backups: Meetchi can now get photos, videos, WhatsApp media, message attachments, voice memos and app documents out of a backup made by iTunes or Finder.
+  * A backup stores every file under a 40-character code. Meetchi rebuilds the real names and dates from the backup's `Manifest.db`, into folders such as `Photos and videos`, `WhatsApp`, `Messages attachments` and `Voice memos`.
+  * It finds backups in the usual places on Windows and macOS, or in any folder you choose, including one recovered from a failed drive.
+  * System and cache files are skipped. Encrypted backups are detected, with an explanation of what to do.
+  * In the window, use the new "iPhone/iPad backup" button. The preview, file types and choosing files work here as for drives. From a terminal: `meetchi ios-backup [folder] OUTDIR`.
+* SanDisk ibi: the drive from an ibi photo box is now recognised alongside the WD My Cloud Home. Files kept in the newer `userStorage` folder are matched back to their database entries. Anything left over is saved as it is.
+
 ## 1.4
 
 * The deep scan now names and sorts the files it finds, using the details stored inside each file. Before, it gave them numbered names like `jpg_0000002CE400.jpg`.
