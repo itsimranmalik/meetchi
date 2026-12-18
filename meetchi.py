@@ -5689,6 +5689,7 @@ def tiff_extent(get, limit):
     make = b""
     dng = False
     data_blocks = 0
+    pana = {}                                     # Panasonic RW2: raw data offset, sensor size
     todo = [u32_(h, 4)]
     seen = set()
     while todo and len(seen) < 64:
@@ -5735,6 +5736,8 @@ def tiff_extent(get, limit):
                 make = ifd[e + 8:e + 8 + cnt]
             if tag == 0xC612:
                 dng = True
+            if h[:4] == b"IIU\x00" and tag in (0x02, 0x03, 0x117, 0x118) and size <= 4:
+                pana[tag] = u32_(ifd, e + 8) if typ == 4 else u16_(ifd, e + 8)
         for a_, b_ in ((0x111, 0x117), (0x144, 0x145), (0x201, 0x202)):
             for o, c in zip(offs.get(a_, []), counts.get(b_, [])):
                 if o + c <= limit:
@@ -5743,6 +5746,11 @@ def tiff_extent(get, limit):
         nxt = u32_(ifd, 2 + 12 * n)
         if nxt:
             todo.append(nxt)
+    if pana.get(0x118):                           # RW2 keeps its raw data at its own offset tag
+        length = pana.get(0x117) or pana.get(0x02, 0) * pana.get(0x03, 0) * 2
+        if length and pana[0x118] + length <= limit:
+            end = max(end, pana[0x118] + length)
+            data_blocks += 1
     if not data_blocks:
         return None
     return end, make, dng
@@ -6138,16 +6146,120 @@ class RefTrack:
             self.starts.add(b[:2])
             self.ends.add(b[-1])
 
+    def learn_av1(self, f):
+        """Learn which OBU header bytes and sequence header this camera writes, to tell its frames from noise."""
+        heads, seqs = set(), set()
+        for off, size in self.sample_offsets()[:600]:
+            f.seek(off)
+            b = f.read(min(size, 1 << 22))
+            q = 0
+            while q < len(b):
+                o = _av1_obu(b, q, len(b))
+                if not o:
+                    break
+                heads.add(b[q])
+                if o[0] == 1:
+                    seqs.add(b[q:q + o[2]])
+                q += o[2]
+        if heads:
+            AV1_REF["heads"] = frozenset(heads)
+            AV1_REF["seqs"] = seqs
+
     @property
     def video_kind(self):
         if self.codec in (b"avc1", b"avc3"):
             return "h264"
         if self.codec in (b"hvc1", b"hev1"):
             return "hevc"
+        if self.codec in PRORES_CODECS:
+            return "prores"
+        if self.codec == b"av01":
+            return "av1"
         return None
 
 
+PRORES_CODECS = {b"apcn", b"apch", b"apcs", b"apco", b"ap4h", b"ap4x", b"aprn", b"aprh"}
+
+
+def _leb128(d, p, end):
+    v = 0
+    for i in range(8):
+        if p + i >= end:
+            return None, 0
+        b = d[p + i]
+        v |= (b & 0x7F) << (7 * i)
+        if not b & 0x80:
+            return v, i + 1
+    return None, 0
+
+
+AV1_FIRST_BYTES = frozenset((t << 3) | 2 | x for t in (1, 3, 4, 5, 6) for x in (0, 4))
+AV1_REF = {}                    # learned from the reference video: OBU header bytes and sequence headers
+
+
+def _av1_obu(d, p, end):
+    """(type, header length, total length) of an AV1 OBU at p, or None. MP4 stores OBUs with sizes."""
+    if p + 2 > end:
+        return None
+    h = d[p]
+    if h & 0x81 or not h & 2 or h not in AV1_REF.get("heads", AV1_FIRST_BYTES):
+        return None
+    t = (h >> 3) & 15
+    if t not in (1, 3, 4, 5, 6, 7, 8, 15):
+        return None
+    hl = 2 if h & 4 else 1
+    size, n = _leb128(d, p + hl, end)
+    if size is None or (n > 1 and d[p + hl + n - 1] == 0) or (t != 4 and size == 0 and t != 1):
+        return None
+    if t == 6 and p + hl + n < end and d[p + hl + n] & 0x80:      # a frame OBU never repeats an old frame
+        return None
+    if t == 1 and AV1_REF.get("seqs") and p + hl + n + size <= end and \
+            bytes(d[p:p + hl + n + size]) not in AV1_REF["seqs"]:
+        return None
+    return t, hl + n, hl + n + size
+
+
+def _av1_shows(d, p):
+    """True if this frame (header) OBU puts a picture on screen."""
+    o = _av1_obu(d, p, p + 16)
+    if not o or o[0] not in (3, 6, 7) or o[1] >= o[2]:
+        return False
+    b = d[p + o[1]]
+    return bool(b & 0x80) or bool((b >> 4) & 1)          # show_existing_frame, else show_frame
+
+
+def _av1_repeat(d, p, kind):
+    """A tiny AV1 frame header that shows an earlier frame again (a whole frame in 3 bytes or so)."""
+    if kind != "av1":
+        return False
+    o = _av1_obu(d, p, p + 16)
+    return bool(o) and o[0] == 3 and o[1] < o[2] and bool(d[p + o[1]] & 0x80) and bool(AV1_REF.get("heads"))
+
+
+def _unit_size(d, p, kind, end):
+    if kind == "prores":
+        return be32(d, p)
+    if kind == "av1":
+        o = _av1_obu(d, p, end)
+        return o[2] if o else 0
+    return 4 + be32(d, p)
+
+
+def _sample_start_ok(d, p, kind):
+    if kind == "prores":
+        return True
+    if kind == "av1":
+        o = _av1_obu(d, p, p + 16)
+        return bool(o) and o[0] in (1, 3, 5, 6)
+    return _nal_starts_picture(d, p, kind, True)[1]
+
+
 def _nal_ok(d, p, kind, end):
+    if kind == "prores":
+        return p + 8 <= end and d[p + 4:p + 8] == b"icpf" and 64 <= be32(d, p) <= min(end - p, 512 << 20)
+    if kind == "av1":
+        o = _av1_obu(d, p, end)
+        return bool(o) and 2 <= o[2] <= end - p and o[2] <= 64 << 20
     if p + 6 > end:
         return False
     ln = be32(d, p)
@@ -6165,7 +6277,14 @@ def _nal_ok(d, p, kind, end):
 
 def _nal_cut_off(d, p, kind, end, biggest):
     """A video unit whose header is fine but whose length runs past the end: the last, half-written frame."""
-    if p + 7 > end or d[p] != 0 or end - p > biggest:
+    if end - p > biggest or p + 8 > end:
+        return False
+    if kind == "prores":
+        return d[p + 4:p + 8] == b"icpf" and end - p < be32(d, p) <= biggest
+    if kind == "av1":
+        o = _av1_obu(d, p, end)
+        return bool(o) and o[0] in (1, 3, 6) and end - p < o[2] <= biggest
+    if d[p] != 0:
         return False
     ln = be32(d, p)
     if ln <= end - p - 4 or ln > biggest:
@@ -6175,6 +6294,12 @@ def _nal_cut_off(d, p, kind, end, biggest):
 
 
 def _nal_starts_picture(d, p, kind, prev_vcl):
+    """(starts a new picture, is picture data). For AV1, prev_vcl means 'a shown frame is already in this sample'."""
+    if kind == "prores":
+        return True, True
+    if kind == "av1":
+        t = _av1_obu(d, p, p + 16)[0]
+        return (t in (1, 3, 5, 6) and prev_vcl), t in (3, 4, 6, 7)
     h = d[p + 4]
     if kind == "h264":
         t = h & 0x1F
@@ -6188,6 +6313,14 @@ def _nal_starts_picture(d, p, kind, prev_vcl):
 
 
 def _is_key(d, p, kind):
+    if kind == "prores":
+        return True
+    if kind == "av1":
+        o = _av1_obu(d, p, p + 16)
+        if not o or o[0] not in (3, 6) or o[1] >= o[2]:
+            return False
+        b = d[p + o[1]]
+        return not b & 0x80 and ((b >> 5) & 3) == 0           # KEY_FRAME
     h = d[p + 4]
     if kind == "h264":
         return (h & 0x1F) == 5
@@ -6340,8 +6473,13 @@ def repair_video(broken, reference, out, log=print):
             aud.learn(f)
         if len(aud.starts) >= 64:             # too varied to help
             aud.starts, aud.ends = set(), set()
+    AV1_REF.clear()
+    if vid is not None and vid.video_kind == "av1":
+        with open(long_path(reference), "rb") as f:
+            vid.learn_av1(f)
     if vid is None:
-        raise ValueError("The reference video uses a format this repair doesn't support (H.264 and H.265 only).")
+        raise ValueError("The reference video uses a format this repair doesn't support (H.264, H.265, ProRes and "
+                         "AV1 only).")
     import mmap
     bf = open(long_path(broken), "rb")
     with bf as f:
@@ -6387,7 +6525,7 @@ def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
             c = k + j * step
             if c >= n:
                 return n if c - step < n else None
-            if _nal_ok(d, c, kind, n) and _nal_starts_picture(d, c, kind, True)[1]:
+            if _nal_ok(d, c, kind, n) and _sample_start_ok(d, c, kind):
                 return c
         return None
 
@@ -6402,6 +6540,8 @@ def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
 
     def follows_ok(nx):
         return nx >= n - 4 or _nal_ok(d, nx, kind, n) or _nal_cut_off(d, nx, kind, n, biggest) or audio_start(nx)
+
+    shown = False                           # AV1: a shown frame is already in the sample being collected
     p = 0
     cur = None              # [offset, size] of the picture being collected
     prev_vcl = False
@@ -6409,22 +6549,25 @@ def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
     first_in_run = True
     while p < n:
         check_stop()
-        if _nal_ok(d, p, kind, n) and (first_in_run or follows_ok(p + 4 + be32(d, p))):
+        if _nal_ok(d, p, kind, n) and (first_in_run or follows_ok(p + _unit_size(d, p, kind, n))):
             first_in_run = False
-            ln = be32(d, p)
-            new_pic, vcl = _nal_starts_picture(d, p, kind, prev_vcl)
-            if cur is None or (new_pic and (prev_vcl or not vcl)):
+            usize = _unit_size(d, p, kind, n)
+            new_pic, vcl = _nal_starts_picture(d, p, kind, shown if kind == "av1" else prev_vcl)
+            if cur is None or (new_pic if kind == "av1" else (new_pic and (prev_vcl or not vcl))):
+                shown = False
                 if cur is not None and cur[2]:
                     v_samples.append((cur[0], cur[1]))
                     v_keys.append(cur[3])
                     cur = None
                 if cur is None:
                     cur = [p, 0, False, False]
-            cur[1] = p + 4 + ln - cur[0]
+            cur[1] = p + usize - cur[0]
+            if kind == "av1" and _av1_shows(d, p):
+                shown = True
             cur[2] = cur[2] or vcl
             cur[3] = cur[3] or (vcl and _is_key(d, p, kind))
             prev_vcl = vcl
-            p += 4 + ln
+            p += usize
             continue
         if _nal_cut_off(d, p, kind, n, biggest):
             break
@@ -6443,20 +6586,25 @@ def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
                 p = q
                 continue
         while q < n:
-            q = d.find(b"\x00", q)
-            if q < 0:
+            if kind == "av1":                   # AV1 units start with an OBU header byte, not a length
+                heads = AV1_REF.get("heads", AV1_FIRST_BYTES)
+                while q < n and d[q] not in heads:
+                    q += 1
+            else:
+                q = d.find(b"\x00", q)
+            if q < 0 or q >= n:
                 q = n
                 break
             if _nal_cut_off(d, q, kind, n, biggest):
                 break
             if _nal_ok(d, q, kind, n):
-                ln = be32(d, q)
-                nx = q + 4 + ln
+                ln = _unit_size(d, q, kind, n)
+                nx = q + ln
                 if nx >= n or _nal_ok(d, nx, kind, n) or nx + 4 > n:
                     break
                 # a single-unit frame followed straight away by sound
-                if audio_start(nx) and _nal_starts_picture(d, q, kind, True)[0] and \
-                        _nal_starts_picture(d, q, kind, True)[1] and ln >= 16:
+                if audio_start(nx) and _sample_start_ok(d, q, kind) and \
+                        _nal_starts_picture(d, q, kind, True)[1] and (ln >= 20 or _av1_repeat(d, q, kind)):
                     break
             q += 1
         if aud is not None:

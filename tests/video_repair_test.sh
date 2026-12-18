@@ -9,7 +9,11 @@ for c in "h264:mp4:2:-c:v libx264 -bf 0 -g 30 -pix_fmt yuv420p -c:a aac -b:a 128
          "hevc:mp4:2:-c:v libx265 -x265-params bframes=0:log-level=none -pix_fmt yuv420p -tag:v hvc1 -c:a aac -b:a 128k" \
          "bframes:mp4:2:-c:v libx264 -bf 3 -g 30 -pix_fmt yuv420p -c:a aac -b:a 128k" \
          "mono:mp4:1:-c:v libx264 -bf 0 -pix_fmt yuv420p -c:a aac -b:a 64k" \
-         "pcm:mov:2:-c:v libx264 -bf 0 -pix_fmt yuv420p -c:a pcm_s16le"; do
+         "pcm:mov:2:-c:v libx264 -bf 0 -pix_fmt yuv420p -c:a pcm_s16le" \
+         "prores:mov:2:-c:v prores_ks -profile:v 2 -c:a pcm_s16le" \
+         "proresaac:mov:2:-c:v prores_ks -profile:v 0 -c:a aac -b:a 128k" \
+         "av1svt:mp4:2:-c:v libsvtav1 -preset 12 -g 30 -svtav1-params log-level=0 -pix_fmt yuv420p -c:a aac -b:a 128k" \
+         "av1aom:mp4:2:-c:v libaom-av1 -cpu-used 8 -row-mt 1 -g 30 -lag-in-frames 0 -c:a aac -b:a 128k"; do
   IFS=: read n e ch opts <<< "$c"
   mk ref_$n.$e 6 $ch "" 440 "$opts"
   mk full_$n.$e 15 $ch ",hue=h=90" 660 "$opts"
