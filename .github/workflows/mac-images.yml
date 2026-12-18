@@ -22,9 +22,9 @@ jobs:
               { diskutil info /Volumes/MTest; } > out/notes.txt 2>&1
               cont=$(diskutil info -plist /Volumes/MTest | plutil -extract APFSContainerReference raw - 2>>out/notes.txt)
               echo "container: $cont" >> out/notes.txt
-              diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" >> out/notes.txt 2>&1
-              echo secret > /Volumes/Secret/secret.txt 2>>out/notes.txt
-              ls /Volumes >> out/notes.txt
+              diskutil apfs addVolume "$cont" APFS Secret -passphrase "meetchi-test" >> out/notes.txt 2>&1 || true
+              echo secret > /Volumes/Secret/secret.txt 2>>out/notes.txt || true
+              ls /Volumes >> out/notes.txt || true
               hdiutil detach /Volumes/Secret >> out/notes.txt 2>&1 || true
             fi
             hdiutil detach /Volumes/MTest || true
