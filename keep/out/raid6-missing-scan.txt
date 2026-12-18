@@ -1,0 +1,6 @@
+Size: 100.0 MB (104857600 bytes)
+
+RAID 6 'runnervmdxvd2:16': 3 of 4 disks present
+  the missing disk's data is rebuilt from parity
+Partition 1: start 0  size 198.0 MB  RAID 6 'runnervmdxvd2:16'  file system: Btrfs  on RAID 6 'runnervmdxvd2:16'
+    label '', 0 subvolume(s)

@@ -1,0 +1,4 @@
+Size: 200.0 MB (209715200 bytes)
+
+RAID 0 'runnervmdxvd2:14': 2 of 2 disks present
+Partition 1: start 0  size 398.0 MB  RAID 0 'runnervmdxvd2:14'  file system: XFS  on RAID 0 'runnervmdxvd2:14'

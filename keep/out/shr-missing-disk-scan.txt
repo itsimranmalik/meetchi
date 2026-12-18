@@ -1,0 +1,10 @@
+Size: 260.0 MB (272629760 bytes)
+
+RAID 1: 2 of 3 disks present
+RAID 5 'DiskStation:2': 2 of 3 disks present
+  the missing disk's data is rebuilt from parity
+Skipping RAID 1 (39.9 MB): the NAS operating system, not your files
+Partition 1: start 42991616  size 20.0 MB  Linux RAID  file system: unknown
+Partition 2: start 42991616  size 20.0 MB  Linux RAID  file system: unknown  on /tmp/nas/shr3.img
+Partition 3: start 0  size 392.0 MB  LVM 'vg1000/lv'  file system: Btrfs  on LVM 'vg1000/lv'
+    label '', 3 subvolume(s): GMT+00-2026.12.18-03.00.00, homes, photo

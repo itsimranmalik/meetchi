@@ -1,0 +1,5 @@
+Size: 260.0 MB (272629760 bytes)
+
+Partition 1: start 0  size 300.0 MB  LVM thin 'vgthin/home'  file system: ext2/3/4  on LVM thin 'vgthin/home'
+Partition 2: start 0  size 400.0 MB  LVM thin 'vgthin/media'  file system: XFS  on LVM thin 'vgthin/media'
+Partition 3: start 0  size 300.0 MB  LVM thin 'vgthin/home_snap'  file system: ext2/3/4  on LVM thin 'vgthin/home_snap'

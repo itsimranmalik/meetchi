@@ -1,0 +1,11 @@
+RAID 10 'runnervmdxvd2:15': 3 of 4 disks present
+
+[RAID 10 'runnervmdxvd2:15']
+
+Volume 1 at offset 0
+  ext4, block 4096 bytes, volume 158.0 MB
+  124 files (8.0 MB)
+Recovering      0.0%  5 B/8.0 MB  26.3 KB/s  ETA 00:05:11  tiny.txt                                                                                  Recovering    100.0%  8.0 MB/8.0 MB  479.3 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/nas/r-raid10-missing/Volume1_report.csv
+
+Recovered 124 files (8.0 MB) into /tmp/nas/r-raid10-missing. Failed: 0.

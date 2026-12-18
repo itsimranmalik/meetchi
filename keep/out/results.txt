@@ -1,0 +1,11 @@
+shr: keep 137/137 exact | deleted 6/6 exact | snapshot 4/4 exact
+shr-missing-disk: keep 137/137 exact | deleted 6/6 exact | snapshot 4/4 exact
+raid1-one-disk: keep 124/124 exact | deleted 0/6 exact
+raid0-xfs: keep 2628/2628 exact | deleted 0/6 exact
+raid10-missing: keep 124/124 exact | deleted 0/6 exact
+raid6-missing: keep 136/136 exact | deleted 6/6 exact
+lvm-striped: keep 124/124 exact | deleted 0/6 exact
+btrfs-raid1-one-disk: keep 136/136 exact | deleted 6/6 exact
+linear: keep 124/124 exact | deleted 0/6 exact
+lvm-thin-home: keep 124/124 exact | deleted 0/6 exact
+lvm-thin-media: keep 2628/2628 exact | deleted 0/6 exact

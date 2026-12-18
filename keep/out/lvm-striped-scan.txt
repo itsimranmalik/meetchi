@@ -1,0 +1,3 @@
+Size: 120.0 MB (125829120 bytes)
+
+Partition 1: start 0  size 232.0 MB  LVM 'vgs/data'  file system: ext2/3/4  on LVM 'vgs/data'

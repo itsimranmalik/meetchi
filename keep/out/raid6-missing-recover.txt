@@ -1,0 +1,12 @@
+RAID 6 'runnervmdxvd2:16': 3 of 4 disks present
+  the missing disk's data is rebuilt from parity
+
+[RAID 6 'runnervmdxvd2:16']
+
+Volume 1: Btrfs, 198.0 MB, node 16384 bytes
+  136 existing files, 6 deleted files found; 142 selected (10.2 MB)
+Recovering      1.9%  195.3 KB/10.2 MB  329.5 MB/s  ETA 00:00:00  doc1.txt                                                                           Recovering    100.0%  10.2 MB/10.2 MB  158.8 MB/s  ETA 00:00:00                                                                                      
+  report: /tmp/nas/r-raid6-missing/Volume1_report.csv
+
+Recovered 142 files (10.2 MB) into /tmp/nas/r-raid6-missing. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

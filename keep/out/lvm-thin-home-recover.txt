@@ -1,0 +1,26 @@
+
+[LVM thin 'vgthin/media']
+
+Volume 1: XFS, 400.0 MB, block 4096 bytes
+  2628 existing files found (XFS keeps no record of deleted ones); 2628 selected (14.0 MB)
+Recovering      0.0%  5 B/14.0 MB  19.8 KB/s  ETA 00:12:05  tiny.txt                                                                                 Recovering    100.0%  14.0 MB/14.0 MB  60.8 MB/s  ETA 00:00:00                                                                                       
+  report: /tmp/nas/r-lvm-thin-home/Volume1_report.csv
+
+[LVM thin 'vgthin/home']
+
+Volume 2 at offset 0
+  ext4, block 4096 bytes, volume 300.0 MB
+  124 files (8.0 MB)
+Recovering      0.0%  5 B/8.0 MB  22.8 KB/s  ETA 00:06:00  tiny.txt                                                                                  Recovering    100.0%  8.0 MB/8.0 MB  452.8 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/nas/r-lvm-thin-home/Volume2_report.csv
+
+[LVM thin 'vgthin/home_snap']
+
+Volume 3 at offset 0
+  ext4, block 4096 bytes, volume 300.0 MB
+  124 files (8.0 MB)
+Recovering      0.0%  5 B/8.0 MB  28.5 KB/s  ETA 00:04:47  tiny.txt                                                                                  Recovering    100.0%  8.0 MB/8.0 MB  470.6 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/nas/r-lvm-thin-home/Volume3_report.csv
+
+Recovered 2876 files (30.0 MB) into /tmp/nas/r-lvm-thin-home. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

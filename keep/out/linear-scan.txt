@@ -1,0 +1,4 @@
+Size: 60.0 MB (62914560 bytes)
+
+linear 'runnervmdxvd2:17': 2 of 2 disks present
+Partition 1: start 0  size 118.0 MB  linear 'runnervmdxvd2:17'  file system: ext2/3/4  on linear 'runnervmdxvd2:17'

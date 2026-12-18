@@ -1,0 +1,4 @@
+Size: 120.0 MB (125829120 bytes)
+
+RAID 1 'runnervmdxvd2:13': 1 of 2 disks present
+Partition 1: start 0  size 119.0 MB  RAID 1 'runnervmdxvd2:13'  file system: ext2/3/4  on RAID 1 'runnervmdxvd2:13'

@@ -1,0 +1,16 @@
+RAID 1: 2 of 3 disks present
+RAID 5 'DiskStation:2': 2 of 3 disks present
+  the missing disk's data is rebuilt from parity
+Skipping RAID 1 (39.9 MB): the NAS operating system, not your files
+Skipping partition at 42991616 (unknown, 20.0 MB). Use 'carve' if it held your files.
+Skipping partition at 42991616 (unknown, 20.0 MB). Use 'carve' if it held your files.
+
+[LVM 'vg1000/lv']
+
+Volume 1: Btrfs, 392.0 MB, node 16384 bytes
+  137 existing files, 6 deleted files found, 4 more in 1 snapshot(s); 147 selected (11.0 MB)
+Recovering      0.5%  56.7 KB/11.0 MB  151.2 MB/s  ETA 00:00:00  IMG_0110.jpg                                                                        Recovering    100.0%  11.0 MB/11.0 MB  162.0 MB/s  ETA 00:00:00                                                                                      
+  report: /tmp/nas/r-shr-missing-disk/Volume1_report.csv
+
+Recovered 147 files (11.0 MB) into /tmp/nas/r-shr-missing-disk. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

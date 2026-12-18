@@ -1,0 +1,8 @@
+  LV              VG     Attr       LSize   Pool Origin Data%  Meta%  Move Log Cpy%Sync Convert
+  home            vgthin Vwi-a-tz-- 300.00m pool        8.52                                   
+  home_snap       vgthin Vwi---tz-k 300.00m pool home                                          
+  [lvol0_pmspare] vgthin ewi-------   4.00m                                                    
+  media           vgthin Vwi-a-tz-- 400.00m pool        21.92                                  
+  pool            vgthin twi-aotz-- 452.00m             25.06  11.91                           
+  [pool_tdata]    vgthin Twi-ao---- 452.00m                                                    
+  [pool_tmeta]    vgthin ewi-ao----   4.00m                                                    

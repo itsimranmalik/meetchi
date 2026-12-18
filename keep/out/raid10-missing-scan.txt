@@ -1,0 +1,4 @@
+Size: 80.0 MB (83886080 bytes)
+
+RAID 10 'runnervmdxvd2:15': 3 of 4 disks present
+Partition 1: start 0  size 158.0 MB  RAID 10 'runnervmdxvd2:15'  file system: ext2/3/4  on RAID 10 'runnervmdxvd2:15'

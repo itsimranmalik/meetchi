@@ -1,0 +1,11 @@
+linear 'runnervmdxvd2:17': 2 of 2 disks present
+
+[linear 'runnervmdxvd2:17']
+
+Volume 1 at offset 0
+  ext4, block 4096 bytes, volume 118.0 MB
+  124 files (8.0 MB)
+Recovering      0.0%  5 B/8.0 MB  28.8 KB/s  ETA 00:04:44  tiny.txt                                                                                  Recovering    100.0%  8.0 MB/8.0 MB  422.2 MB/s  ETA 00:00:00                                                                                        
+  report: /tmp/nas/r-linear/Volume1_report.csv
+
+Recovered 124 files (8.0 MB) into /tmp/nas/r-linear. Failed: 0.

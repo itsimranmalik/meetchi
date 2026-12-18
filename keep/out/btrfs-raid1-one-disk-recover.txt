@@ -1,0 +1,8 @@
+
+Volume 1: Btrfs, 600.0 MB, node 16384 bytes, 1 of 2 disks present
+  136 existing files, 6 deleted files found; 142 selected (10.2 MB)
+Recovering      1.9%  195.3 KB/10.2 MB  375.4 MB/s  ETA 00:00:00  doc1.txt                                                                           Recovering    100.0%  10.2 MB/10.2 MB  168.9 MB/s  ETA 00:00:00                                                                                      
+  report: /tmp/nas/r-btrfs-raid1-one-disk/Volume1_report.csv
+
+Recovered 142 files (10.2 MB) into /tmp/nas/r-btrfs-raid1-one-disk. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.
