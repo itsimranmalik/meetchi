@@ -57,10 +57,19 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - name: Release notes from CHANGELOG.md
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          awk -v v="## $v" '$0==v{p=1;next} /^## /{p=0} p' CHANGELOG.md > notes.md
+          printf '\n### Downloads\n\n- Windows: Meetchi-Windows.zip (unzip, double-click Meetchi.exe; if SmartScreen appears choose More info, Run anyway)\n- macOS: Meetchi-macOS.zip (unzip, right-click Meetchi and choose Open the first time)\n- Linux: Meetchi-Linux.tar.gz (extract and run ./meetchi)\n' >> notes.md
+          cat notes.md
       - uses: actions/download-artifact@v4
         with:
           path: out
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          name: Meetchi ${{ github.ref_name }}
+          body_path: notes.md
           files: out/*

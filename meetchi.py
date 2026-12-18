@@ -25,7 +25,9 @@ Stages, for those who prefer commands
                names and folders are rebuilt from the device's index.db.
   carve    Signature scan of raw sectors for when the file system is gone
            (JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF,
-           DOCX/XLSX/PPTX/ZIP, DOC/XLS/PPT, SQLite, 7z, WEBP).
+           DOCX/XLSX/PPTX/ZIP, DOC/XLS/PPT, SQLite, 7z, WEBP). Files are named
+           and sorted from their own details: photos by date taken and camera,
+           videos by date, music by artist and title, documents by title.
 
 Safety: nothing is ever written to the drive being recovered. If a drive is
 failing, image it first and recover from the image. Needs Administrator
@@ -50,7 +52,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.3"
+VERSION = "1.4"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -2610,9 +2612,22 @@ def carve_isobmff(z):
 
 
 def carve_pdf(z):
+    def next_header(lo, hi):
+        """Offset of another PDF starting on a sector boundary in [lo, hi), else -1."""
+        k = lo
+        while True:
+            k = z.find(b"%PDF-", k, hi)
+            if k < 0 or (z.st + k) % 512 == 0:
+                return k
+            k += 1
+
     j, last = 5, None
     while True:
-        k = z.find(b"%%EOF", j, None if last is None else last + 4 * MiB)
+        window = None if last is None else last + 4 * MiB
+        k = z.find(b"%%EOF", j, window)
+        h = next_header(j, k if k >= 0 else (window if window is not None else z.n))
+        if h >= 0:                      # the next file begins before another %%EOF
+            break
         if k < 0:
             break
         last = k + 5
@@ -2793,6 +2808,247 @@ TYPE_GROUPS = {"jpg": ["jpg"], "png": ["png"], "gif": ["gif"], "bmp": ["bmp"],
                "mp3": ["mp3"]}
 
 
+# --------------------------------------------------------------------------
+# naming deep scan results from the details stored inside each file
+# --------------------------------------------------------------------------
+
+CATEGORY = {}
+for _c, _exts in (("Photos", "jpg png gif bmp heic avif webp tif cr3"), ("Videos", "mp4 mov avi 3gp m4v"),
+                  ("Music", "mp3 m4a wav"), ("Documents", "pdf docx xlsx pptx doc xls ppt odt ods epub msg")):
+    for _e in _exts.split():
+        CATEGORY[_e] = _c
+
+
+def _parse_tiff(t):
+    """EXIF tags (make, model, dates) from a TIFF block."""
+    import struct
+    if t[:2] == b"II":
+        bo = "<"
+    elif t[:2] == b"MM":
+        bo = ">"
+    else:
+        return {}
+    out = {}
+
+    def ifd(off, depth):
+        if depth > 3 or off + 2 > len(t):
+            return
+        n = struct.unpack_from(bo + "H", t, off)[0]
+        for i in range(min(n, 400)):
+            e = off + 2 + 12 * i
+            if e + 12 > len(t):
+                return
+            tag, typ, cnt = struct.unpack_from(bo + "HHI", t, e)
+            if typ == 2 and tag in (0x010F, 0x0110, 0x0132, 0x9003, 0x9004) and cnt < 256:
+                vo = e + 8 if cnt <= 4 else struct.unpack_from(bo + "I", t, e + 8)[0]
+                s = t[vo:vo + cnt].split(b"\0")[0].decode("ascii", "replace").strip()
+                if s:
+                    out[tag] = s
+            elif tag == 0x8769 and typ in (4, 13):
+                ifd(struct.unpack_from(bo + "I", t, e + 8)[0], depth + 1)
+
+    try:
+        ifd(struct.unpack_from(bo + "I", t, 4)[0], 0)
+    except Exception:
+        pass
+    return out
+
+
+def _exif_meta(data):
+    t = None
+    i = data.find(b"Exif\x00\x00")
+    if i >= 0:
+        t = data[i + 6:i + 6 + 131072]
+    else:
+        i = data.find(b"eXIf")                 # PNG
+        if i >= 0:
+            t = data[i + 4:i + 4 + 131072]
+    if not t:
+        return {}
+    tags = _parse_tiff(t)
+    meta = {}
+    for tag in (0x9003, 0x9004, 0x0132):
+        m = re.match(r"(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)", tags.get(tag, ""))
+        if m:
+            meta["date"] = tuple(int(x) for x in m.groups())
+            break
+    make, model = tags.get(0x010F, ""), tags.get(0x0110, "")
+    if model:
+        meta["camera"] = model if make.split(" ")[0].lower() in model.lower() else ("%s %s" % (make, model)).strip()
+    elif make:
+        meta["camera"] = make
+    return meta
+
+
+def _mvhd_date(src, st, size):
+    """Creation date from an MP4/MOV 'mvhd' box (seconds since 1904)."""
+    j = 0
+    while j + 16 <= size:
+        h = src.read(st + j, 16)
+        bsz, typ = be32(h, 0), h[4:8]
+        if bsz == 1:
+            bsz = be64(h, 8)
+        if bsz < 8:
+            return None
+        if typ == b"moov":
+            moov = src.read(st + j, min(bsz, 16 * MiB))
+            k = moov.find(b"mvhd")
+            if k < 0 or k + 16 > len(moov):
+                return None
+            ver = moov[k + 4]
+            secs = be64(moov, k + 8) if ver == 1 else be32(moov, k + 8)
+            t = secs - 2082844800
+            if 631152000 < t < time.time() + 86400 * 400:          # 1990 .. next year
+                return tuple(time.localtime(t)[:6])
+            return None
+        j += bsz
+    return None
+
+
+def _pdf_string(raw):
+    if raw.startswith(b"<"):
+        try:
+            raw = bytes.fromhex(raw[1:-1].decode())
+        except ValueError:
+            return ""
+    else:
+        raw = raw[1:-1]
+        out, i = bytearray(), 0
+        while i < len(raw):
+            c = raw[i]
+            if c == 0x5C and i + 1 < len(raw):
+                n = raw[i + 1]
+                if 0x30 <= n <= 0x37:
+                    m = re.match(rb"[0-7]{1,3}", raw[i + 1:i + 4])
+                    out.append(int(m.group(), 8) & 0xFF)
+                    i += 1 + len(m.group())
+                    continue
+                out.append({0x6E: 10, 0x72: 13, 0x74: 9}.get(n, n))
+                i += 2
+                continue
+            out.append(c)
+            i += 1
+        raw = bytes(out)
+    if raw[:2] == b"\xfe\xff":
+        return raw[2:].decode("utf-16-be", "replace")
+    return raw.decode("latin-1")
+
+
+def _pdf_meta(data):
+    meta = {}
+    for key, name in ((b"Title", "title"), (b"Author", "author"), (b"CreationDate", "created")):
+        m = re.search(rb"/" + key + rb"\s*(\((?:\\.|[^\\)])*\)|<[0-9A-Fa-f\s]*>)", data, re.S)
+        if m:
+            v = _pdf_string(m.group(1)).strip()
+            if v:
+                meta[name] = v
+    m = re.match(r"D:(\d{4})(\d\d)(\d\d)(\d\d)?(\d\d)?(\d\d)?", meta.pop("created", ""))
+    if m:
+        meta["date"] = tuple(int(x or 0) for x in m.groups())
+    return meta
+
+
+def _office_meta(blob):
+    import html
+    import zipfile
+    meta = {}
+    try:
+        z = zipfile.ZipFile(io_bytes(blob))
+        names = set(z.namelist())
+        xml = z.read("docProps/core.xml").decode("utf-8", "replace") if "docProps/core.xml" in names else \
+            z.read("meta.xml").decode("utf-8", "replace") if "meta.xml" in names else ""
+    except Exception:
+        return meta
+    for tag, name in (("dc:title", "title"), ("dc:creator", "author"), ("meta:initial-creator", "author"),
+                      ("dcterms:created", "created"), ("meta:creation-date", "created")):
+        m = re.search(r"<%s[^>]*>(.*?)</%s>" % (tag, tag), xml, re.S)
+        if m and m.group(1).strip() and name not in meta:
+            meta[name] = html.unescape(m.group(1).strip())
+    m = re.match(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)", meta.pop("created", ""))
+    if m:
+        meta["date"] = tuple(int(x) for x in m.groups())
+    return meta
+
+
+def io_bytes(b):
+    import io
+    return io.BytesIO(b)
+
+
+def _id3_meta(data):
+    if data[:3] != b"ID3" or len(data) < 10:
+        return {}
+    ver = data[3]
+    end = 10 + ((data[6] << 21) | (data[7] << 14) | (data[8] << 7) | data[9])
+    j, meta = 10, {}
+    while j + 10 <= min(end, len(data)):
+        fid = data[j:j + 4]
+        if not fid.strip(b"\0"):
+            break
+        sz = ((data[j + 4] << 21) | (data[j + 5] << 14) | (data[j + 6] << 7) | data[j + 7]) if ver >= 4 \
+            else be32(data, j + 4)
+        body = data[j + 10:j + 10 + sz]
+        if fid in (b"TIT2", b"TPE1", b"TALB") and body:
+            enc, txt = body[0], body[1:]
+            codec = {0: "latin-1", 1: "utf-16", 2: "utf-16-be", 3: "utf-8"}.get(enc, "latin-1")
+            v = txt.decode(codec, "replace").split("\x00")[0].strip()
+            if v:
+                meta[{b"TIT2": "title", b"TPE1": "artist", b"TALB": "album"}[fid]] = v
+        j += 10 + sz
+    return meta
+
+
+def file_metadata(src, st, size, ext):
+    try:
+        if ext in ("jpg", "heic", "avif", "png", "tif", "webp", "cr3"):
+            return _exif_meta(src.read(st, min(size, 4 * MiB)))
+        if ext in ("mp4", "mov", "3gp", "m4v", "m4a"):
+            d = _mvhd_date(src, st, size)
+            return {"date": d} if d else {}
+        if ext == "pdf":
+            data = src.read(st, min(size, 2 * MiB))
+            if size > 2 * MiB:
+                data += src.read(st + size - 2 * MiB, 2 * MiB)
+            return _pdf_meta(data)
+        if ext in ("docx", "xlsx", "pptx", "odt", "ods") and size <= 200 * MiB:
+            return _office_meta(src.read(st, size))
+        if ext == "mp3":
+            return _id3_meta(src.read(st, min(size, 1 * MiB)))
+    except Exception:
+        pass
+    return {}
+
+
+def _clean(s, limit=80):
+    s = re.sub(r"\s+", " ", safe_name(s)).strip(" ._")
+    return s[:limit].rstrip(" ._")
+
+
+def smart_path(ext, meta, st):
+    """Folder and file name for a carved file, from its own metadata when it has some."""
+    cat = CATEGORY.get(ext, "Other")
+    d = meta.get("date")
+    if cat in ("Photos", "Videos"):
+        if d and 1990 <= d[0] <= time.localtime().tm_year + 1:
+            name = "%04d-%02d-%02d %02d.%02d.%02d" % d
+            if meta.get("camera"):
+                name += " " + _clean(meta["camera"], 40)
+            return [cat, "%04d" % d[0], "%04d-%02d" % (d[0], d[1])], name + "." + ext, "date taken"
+        return [cat, "Undated"], "%s_%012X.%s" % (ext, st, ext), ""
+    if cat == "Music" and (meta.get("title") or meta.get("artist")):
+        artist, title = _clean(meta.get("artist", ""), 60), _clean(meta.get("title", ""), 80)
+        name = " - ".join(x for x in (artist, title) if x)
+        return [cat] + ([artist] if artist else []), name + "." + ext, "song tags"
+    if cat == "Documents" and meta.get("title"):
+        title = _clean(meta["title"])
+        if title and not re.match(r"(?i)^(untitled|microsoft (word|excel|powerpoint)|document\d*)$", title):
+            author = _clean(meta.get("author", ""), 40)
+            return [cat], title + (" - " + author if author else "") + "." + ext, "document title"
+    if cat == "Other":
+        return [cat, ext], "%s_%012X.%s" % (ext, st, ext), ""
+    return [cat, ext], "%s_%012X.%s" % (ext, st, ext), ""
+
+
 def cmd_carve(a):
     src = open_source(a.image, a.map)
     carvers = CARVERS
@@ -2831,7 +3087,9 @@ def cmd_carve(a):
     RUN["outputs"].append(a.outdir)
     report = open(long_path(os.path.join(a.outdir, "carve_report.csv")), "w", newline="", encoding="utf-8")
     w = csv.writer(report)
-    w.writerow(["File", "Type", "Offset", "Size", "Condition"])
+    w.writerow(["File", "Type", "Offset", "Size", "Condition", "Named from"])
+    used = set()
+    named = 0
     counts = {}
     next_free = start
     prog = Progress("Carving      ", end - start)
@@ -2864,9 +3122,20 @@ def cmd_carve(a):
                 size, ext = res
                 if size < 64 or size > mx or st + size > src.size:
                     continue
-                d = os.path.join(a.outdir, ext)
+                if a.plain_names:
+                    folders, name, why = [ext], "%s_%012X.%s" % (ext, st, ext), ""
+                else:
+                    folders, name, why = smart_path(ext, file_metadata(src, st, size, ext), st)
+                d = os.path.join(a.outdir, *folders)
                 os.makedirs(long_path(d), exist_ok=True)
-                name = "%s_%012X.%s" % (ext, st, ext)
+                stem, dot_ext = os.path.splitext(name)
+                k = 2
+                while os.path.join(d, name).lower() in used or os.path.exists(long_path(os.path.join(d, name))):
+                    name = "%s (%d)%s" % (stem, k, dot_ext)
+                    k += 1
+                used.add(os.path.join(d, name).lower())
+                if why:
+                    named += 1
                 with open(long_path(os.path.join(d, name)), "wb") as f:
                     done = 0
                     while done < size:
@@ -2874,7 +3143,7 @@ def cmd_carve(a):
                         f.write(src.read(st + done, k))
                         done += k
                 cond = "has unreadable sectors" if src.damaged(st, size) else "good"
-                w.writerow([os.path.join(ext, name), ext, st, size, cond])
+                w.writerow([os.path.join(*(folders + [name])), ext, st, size, cond, why or "no details inside"])
                 counts[ext] = counts.get(ext, 0) + 1
                 if kind != "riff" or ext != "avi":
                     next_free = st + -(-size // align) * align
@@ -2887,8 +3156,12 @@ def cmd_carve(a):
         report.close()
     prog.done()
     print("Carved: " + (", ".join("%s %d" % kv for kv in sorted(counts.items())) or "nothing"))
-    print("Carved files have no original names or folders. Fragmented files (common for large videos) "
-          "may be incomplete. Report: %s" % os.path.join(a.outdir, "carve_report.csv"))
+    total = sum(counts.values())
+    if total and not a.plain_names:
+        print("Named %d of %d files from the details stored inside them (date taken, camera, title, artist); "
+              "the rest keep a numbered name." % (named, total))
+    print("Fragmented files (common for large videos) may be incomplete. Report: %s"
+          % os.path.join(a.outdir, "carve_report.csv"))
 
 
 # --------------------------------------------------------------------------
@@ -3100,7 +3373,8 @@ def cmd_wizard(a):
         if not found:
             print(" No file system could be read, so trying a deep signature scan.")
         cmd_carve(argparse.Namespace(image=work, outdir=os.path.join(dest, "Carved"), map=None,
-                                     types=None, unallocated_only=found, align=512, start=0, end=0))
+                                     types=None, unallocated_only=found, align=512, start=0, end=0,
+                                     plain_names=False))
     print("\n Finished. Open the report CSV files in %s to see every file and its condition." % dest)
 
 
@@ -3859,6 +4133,8 @@ def main():
     p.add_argument("--unallocated-only", action="store_true",
                    help="skip space used by existing NTFS files (avoids duplicating 'recover' results)")
     p.add_argument("--align", type=int, default=512, help="only look for files starting on this boundary")
+    p.add_argument("--plain-names", action="store_true",
+                   help="name files by type and position only, without reading dates, titles or tags")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int, default=0)
     p.set_defaults(fn=cmd_carve)

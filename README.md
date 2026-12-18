@@ -17,7 +17,7 @@ Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 | Windows drives (NTFS) | Names, folders and dates, including deleted files. It reports whether each deleted file has been overwritten, and handles fragmented, sparse and compressed files. It finds lost partitions and works with a damaged boot sector or MFT. |
 | USB sticks, SD cards, cameras (FAT12/16/32, exFAT) | Names, folders and dates, including deleted files and folders and long file names |
 | Linux and NAS drives (ext2/3/4) | All existing files with names and folders |
-| Anything else, or badly damaged drives | Deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content (no names) |
+| Anything else, or badly damaged drives | A deep scan finds JPEG, PNG, GIF, BMP, HEIC, MP4/MOV, AVI, WAV, MP3, PDF, DOCX/XLSX/PPTX, DOC/XLS/PPT, ZIP, 7z, SQLite and WEBP files by their content. It names and sorts them from the details inside each file, for example `Photos/2024/2024-07/2024-07-03 10.59.12 Canon EOS 80D.jpg`, `Music/Artist/Artist - Title.mp3`, or a document's own title. |
 | Failing drives | Clones the drive to an image, reading good areas first and coming back for bad ones. Resumable, with a GNU ddrescue compatible map file. |
 
 ## Which drives it works with
@@ -130,7 +130,7 @@ When you recover from an image, any file that touches a sector the drive could n
 
 * `Volume1/Existing/...` and `Volume1/Deleted/...`: the recovered files
 * `Volume1_report.csv`: every file, its condition (`good`, `possibly overwritten NN%`, `has unreadable sectors`) and where it was saved
-* `Carved/...`: files found by the deep scan
+* `Carved/...`: files found by the deep scan, sorted into Photos, Videos, Music, Documents and Other
 
 ## Logo
 
@@ -152,7 +152,7 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * A simulated WD My Cloud Home disk
 * The window, run under a virtual display: a preview scan, choosing files, recovering only those files, falling back to the deep scan, and stopping
 * Imaging with injected bad sectors and a resumed run
-* Carving
+* Carving, and naming carved files from their dates, cameras, titles and tags
 
 They need Linux with ntfs-3g, e2fsprogs, fuse2fs, dosfstools, mtools, exfatprogs, exfat-fuse, ffmpeg, Pillow, python-docx, openpyxl, reportlab and py7zr. They are scripts rather than a pytest suite, and they write their files under `/tmp`.
 
