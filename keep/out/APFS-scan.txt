@@ -1,0 +1,4 @@
+Size: 160.0 MB (167772160 bytes)
+
+Partition 1: start 20480  size 160.0 MB  Mac APFS 'disk image'  file system: APFS
+    volume 'MTest', 9.0 MB used

@@ -1,0 +1,11 @@
+  APFS container, block 4096 bytes, 160.0 MB, 1 volume(s)
+  Searching the whole container for old folder records (this reads every block)...
+Searching       5.0%  8.0 MB/160.0 MB  264.4 MB/s  ETA 00:00:00  1 old folder records                                                                Searching      95.0%  152.0 MB/160.0 MB  280.1 MB/s  ETA 00:00:00  11 old folder records                                                             Searching     100.0%  160.0 MB/160.0 MB  281.4 MB/s  ETA 00:00:00                                                                                    
+
+Volume 1: APFS 'MTest', 9.0 MB used
+  51 existing files, 8 deleted files found; 59 selected (12.0 MB)
+Recovering     13.3%  1.6 MB/12.0 MB  1.6 GB/s  ETA 00:00:00  b.bin                                                                                  Recovering    100.0%  12.0 MB/12.0 MB  264.4 MB/s  ETA 00:00:00                                                                                      
+  report: work/t-APFS/Volume1_report.csv
+
+Recovered 59 files (12.0 MB) into work/t-APFS. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

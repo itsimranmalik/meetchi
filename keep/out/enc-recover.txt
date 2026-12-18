@@ -1,0 +1,12 @@
+  APFS container, block 4096 bytes, 1.1 GB, 2 volume(s)
+
+Volume 1: APFS 'Plain', 24.0 KB used
+  1 existing files, 0 deleted files found; 1 selected (6 B)
+Recovering    100.0%  6 B/6 B  16.8 KB/s  ETA 00:00:00  plain.txt                                                                                    Recovering    100.0%  6 B/6 B  8.1 KB/s  ETA 00:00:00                                                                                                
+  report: work/r-enc/Volume1_report.csv
+
+Volume 2: APFS 'Secret', 36.0 KB used
+  This volume is encrypted with FileVault. Unlock it on a Mac, then recover from the unlocked disk, or use Disk Utility to copy the files off.
+
+Recovered 1 files (6 B) into work/r-enc. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

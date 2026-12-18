@@ -1,0 +1,13 @@
+/dev/disk3          	GUID_partition_scheme          	
+/dev/disk3s1        	Apple_APFS                     	
+/dev/disk4          	EF57347C-0000-11AA-AA11-0030654	
+/dev/disk4s1        	41504653-0000-11AA-AA11-0030654	/Volumes/Plain
+Will export new encrypted APFS Volume "Secret" from APFS Container Reference disk4
+Started APFS operation on disk4
+Preparing to add APFS Volume to APFS Container disk4
+Creating APFS Volume
+Created new APFS Volume disk4s2
+Mounting APFS Volume
+Setting volume permissions
+Disk from APFS operation: disk4s2
+Finished APFS operation on disk4

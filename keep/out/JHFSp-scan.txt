@@ -1,0 +1,3 @@
+Size: 160.0 MB (167772160 bytes)
+
+Partition 1: start 20480  size 160.0 MB  Mac HFS+ 'disk image'  file system: HFS+

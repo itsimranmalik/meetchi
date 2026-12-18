@@ -1,0 +1,8 @@
+
+Volume 1: HFS+, block 4096 bytes, 160.0 MB, journaled
+  51 existing files, 8 deleted files found; 59 selected (12.0 MB)
+Recovering      0.0%  0 B/12.0 MB  0 B/s  ETA 00:00:00  Empty.txt                                                                                    Recovering    100.0%  12.0 MB/12.0 MB  272.6 MB/s  ETA 00:00:00                                                                                      
+  report: work/t-JHFSp/Volume1_report.csv
+
+Recovered 59 files (12.0 MB) into work/t-JHFSp. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

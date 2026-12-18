@@ -1,0 +1,5 @@
+Size: 1.1 GB (1153433600 bytes)
+
+Partition 1: start 20480  size 1.1 GB  Mac APFS 'disk image'  file system: APFS
+    volume 'Plain', 24.0 KB used
+    volume 'Secret', 36.0 KB used, FileVault encrypted

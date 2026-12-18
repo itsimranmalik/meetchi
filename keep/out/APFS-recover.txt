@@ -1,0 +1,9 @@
+  APFS container, block 4096 bytes, 160.0 MB, 1 volume(s)
+
+Volume 1: APFS 'MTest', 9.0 MB used
+  51 existing files, 8 deleted files found; 59 selected (12.0 MB)
+Recovering     13.3%  1.6 MB/12.0 MB  1.5 GB/s  ETA 00:00:00  b.bin                                                                                  Recovering    100.0%  12.0 MB/12.0 MB  270.2 MB/s  ETA 00:00:00                                                                                      
+  report: work/r-APFS/Volume1_report.csv
+
+Recovered 59 files (12.0 MB) into work/r-APFS. Failed: 0.
+Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.

@@ -1,0 +1,57 @@
++ diskutil info /Volumes/MTest
+   Device Identifier:         disk8s1
+   Device Node:               /dev/disk8s1
+   Whole:                     No
+   Part of Whole:             disk8
+
+   Volume Name:               MTest
+   Mounted:                   Yes
+   Mount Point:               /Volumes/MTest
+
+   Partition Type:            41504653-0000-11AA-AA11-00306543ECAC
+   File System Personality:   APFS
+   Type (Bundle):             apfs
+   Name (User Visible):       APFS
+   Owners:                    Disabled
+
+   OS Can Be Installed:       Yes
+   Media Type:                Generic
+   Protocol:                  Disk Image
+   SMART Status:              Not Supported
+   Volume UUID:               4316C7D1-3673-4765-9BB7-32ADA51D4121
+   Disk / Partition UUID:     4316C7D1-3673-4765-9BB7-32ADA51D4121
+
+   Disk Size:                 167.7 MB (167731200 Bytes) (exactly 327600 512-Byte-Units)
+   Device Block Size:         4096 Bytes
+
+   Volume Used Space:         9.4 MB (9412608 Bytes) (exactly 18384 512-Byte-Units)
+   Container Total Space:     167.7 MB (167731200 Bytes) (exactly 327600 512-Byte-Units)
+   Container Free Space:      156.9 MB (156889088 Bytes) (exactly 306424 512-Byte-Units)
+   Allocation Block Size:     4096 Bytes
+
+   Media OS Use Only:         No
+   Media Read-Only:           No
+   Volume Read-Only:          No
+
+   Device Location:           External
+   Removable Media:           Removable
+   Media Removal:             Software-Activated
+
+   Solid State:               Info not available
+
+   This disk is an APFS Volume.  APFS Information:
+   APFS Container:            disk8
+   APFS Physical Store:       disk7s1
+   Encrypted:                 No
+   FileVault:                 No
+   Sealed:                    No
+   Locked:                    No
+
+container: disk8
+Will export new encrypted APFS Volume "Secret" from APFS Container Reference disk8
+Started APFS operation on disk8
+Preparing to add APFS Volume to APFS Container disk8
+Error: -69493: You can't add any more APFS Volumes to its APFS Container
+Macintosh HD
+MTest
+hdiutil: detach failed - No such file or directory
