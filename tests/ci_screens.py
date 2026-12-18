@@ -7,6 +7,9 @@ os.environ["XDG_CONFIG_HOME"] = tmp
 if sys.platform == "darwin":
     os.environ["HOME"] = tmp
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if sys.platform == "win32":
+    import ctypes
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)     # so the capture covers the whole window
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import meetchi as h

@@ -3991,8 +3991,10 @@ def describe_drives():
             for d in sorted(data, key=lambda x: int(x.get("Number") or 0)):
                 vols, used = [], 0
                 for v in d.get("Vols") or []:
-                    if v.get("Letter") or v.get("Label"):
-                        vols.append({"letter": (v.get("Letter") or "").strip(), "label": v.get("Label") or "",
+                    letter = (v.get("Letter") or "").replace("\x00", "").strip()     # no letter comes as a NUL
+                    label = (v.get("Label") or "").replace("\x00", "").strip()
+                    if letter or label:
+                        vols.append({"letter": letter, "label": label,
                                      "fs": v.get("FS") or "", "size": v.get("Size") or 0, "free": v.get("Free")})
                     if v.get("Free") is not None and v.get("Size"):
                         used += max(0, int(v["Size"]) - int(v["Free"]))
@@ -4224,7 +4226,7 @@ TA = {
     "incomplete (cluster chain broken)": "முழுமையில்லை", "size differs from database": "அளவு வேறுபடுகிறது",
     "Tamil letters may not display correctly on Linux (a limit of the Tk toolkit). Windows and Mac show them "
     "properly.": "Linux-இல் தமிழ் எழுத்துகள் சரியாகத் தெரியாமல் போகலாம் (Tk கருவியின் வரம்பு). Windows, Mac-இல் "
-                 "சரியாகத் தெரியும்.", "☾  Dark": "☾  இருண்ட", "☀  Light": "☀  வெளிச்சம்",
+                 "சரியாகத் தெரியும்.", "Dark mode": "இருண்ட பயன்முறை", "Light mode": "வெளிச்ச பயன்முறை",
     "Recover files from hard drives, SSDs, USB sticks, memory cards and iPhone backups":
         "ஹார்ட் டிரைவ், SSD, USB ஸ்டிக், மெமரி கார்டு, iPhone காப்புப்பிரதிகளிலிருந்து கோப்புகளை மீட்டெடுங்கள்",
     "‹  Back": "‹  பின்செல்", "Next  ›": "அடுத்து  ›",
@@ -4235,7 +4237,7 @@ TA = {
         "இங்கேயே நிறுத்தி ஒரு தொழில்முறை மீட்பு சேவையை அணுகவும். டிரைவை ஃபார்மேட் செய்யுமாறு Windows கேட்டால், "
         "எப்போதும் வேண்டாம் என்று சொல்லுங்கள்.",
     "Contains": "உள்ளடக்கம்", "Size": "அளவு", "Used": "பயன்பாட்டில்", "Type": "வகை", "Health": "ஆரோக்கியம்",
-    "↻  Refresh": "↻  புதுப்பி", "Or recover from:": "அல்லது இதிலிருந்து மீட்டெடு:",
+    "Refresh": "புதுப்பி", "Or recover from:": "அல்லது இதிலிருந்து மீட்டெடு:",
     "iPhone/iPad backup…": "iPhone/iPad காப்புப்பிரதி…", "Disk image file…": "டிஸ்க் இமேஜ் கோப்பு…",
     "Drive letter…": "டிரைவ் எழுத்து…", "Check drive health": "டிரைவின் ஆரோக்கியத்தைச் சரிபார்",
     "nothing this computer can read": "இந்தக் கணினியால் படிக்கக்கூடியது எதுவும் இல்லை",
@@ -4675,7 +4677,9 @@ class App:
             except Exception:
                 pass
         st.theme_use("clam")
-        base = (fam, 10)
+        k = 1.3 if sys.platform == "darwin" else 1.0
+        fs = lambda n: int(round(n * k))
+        base = (fam, fs(10))
         st.configure(".", background=p["bg"], foreground=p["fg"], fieldbackground=p["surface"],
                      bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"], troughcolor=p["border"],
                      focuscolor=p["accent"], selectbackground=p["select"], selectforeground=p["fg"],
@@ -4694,7 +4698,7 @@ class App:
                          bordercolor=p["accent"] if accent else p["border"],
                          lightcolor=p["accent"] if accent else p["surface"],
                          darkcolor=p["accent"] if accent else p["surface"],
-                         padding=pad, font=(fam, 10, "bold"))
+                         padding=pad, font=(fam, fs(10), "bold"))
             st.map(name, background=[("disabled", p["border"]), ("pressed", p["accent_hover"] if accent else p["select"]),
                                      ("active", p["accent_hover"] if accent else p["select"])],
                    foreground=[("disabled", p["muted"])],
@@ -4720,7 +4724,7 @@ class App:
                      bordercolor=p["border"], lightcolor=p["surface"], darkcolor=p["surface"], rowheight=px(24))
         st.map("Treeview", background=[("selected", p["select"])], foreground=[("selected", p["fg"])])
         st.configure("Treeview.Heading", background=p["bg"], foreground=p["heading"], relief="flat",
-                     bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"], font=(fam, 10, "bold"),
+                     bordercolor=p["border"], lightcolor=p["bg"], darkcolor=p["bg"], font=(fam, fs(10), "bold"),
                      padding=(px(4), px(3)))
         st.map("Treeview.Heading", background=[("active", p["select"])])
         for o in ("Vertical", "Horizontal"):
@@ -4732,15 +4736,15 @@ class App:
         st.configure("TSeparator", background=p["border"])
         st.configure("TPanedwindow", background=p["bg"])
         st.configure("Sash", sashthickness=px(6), gripcount=0, background=p["bg"])
-        st.configure("Title.TLabel", font=(fam, 18, "bold"), foreground=p["heading"])
-        st.configure("H.TLabel", font=(fam, 13, "bold"), foreground=p["heading"])
-        st.configure("Big.TLabel", font=(fam, 21, "bold"), foreground=p["heading"])
+        st.configure("Title.TLabel", font=(fam, fs(18), "bold"), foreground=p["heading"])
+        st.configure("H.TLabel", font=(fam, fs(13), "bold"), foreground=p["heading"])
+        st.configure("Big.TLabel", font=(fam, fs(21), "bold"), foreground=p["heading"])
         st.configure("Muted.TLabel", foreground=p["muted"])
         st.configure("Warn.TLabel", foreground=p["warn"])
         st.configure("Good.TLabel", foreground=p["good"])
-        st.configure("Found.TLabel", foreground=p["amber"], font=(fam, 11, "bold"))
+        st.configure("Found.TLabel", foreground=p["amber"], font=(fam, fs(11), "bold"))
         st.configure("Step.TLabel", foreground=p["step"])
-        st.configure("StepOn.TLabel", foreground=p["accent"], font=(fam, 10, "bold"))
+        st.configure("StepOn.TLabel", foreground=p["accent"], font=(fam, fs(10), "bold"))
         self.root.configure(bg=p["bg"])
         if IS_WIN:
             try:                                     # dark title bar to match
@@ -4783,7 +4787,7 @@ class App:
         cb.pack(side="right")
         cb.bind("<<ComboboxSelected>>", self.on_language)
         ttk.Label(tools, text="Language").pack(side="right", padx=(self.px(12), self.px(4)))
-        ttk.Button(tools, text="☀  Light" if self.dark else "☾  Dark", command=self.toggle_theme).pack(side="right")
+        ttk.Button(tools, text="Light mode" if self.dark else "Dark mode", command=self.toggle_theme).pack(side="right")
         self.stepbar = ttk.Frame(outer)
         self.stepbar.pack(fill="x", pady=(self.px(12), self.px(6)))
         ttk.Separator(outer).pack(fill="x")
@@ -4877,7 +4881,7 @@ class App:
         self.dtree.bind("<Double-1>", lambda e: self.source and self.show("options"))
         row = ttk.Frame(b)
         row.pack(fill="x", pady=self.px(8))
-        ttk.Button(row, text="\u21bb  Refresh", command=self.refresh_drives).pack(side="left")
+        ttk.Button(row, text="Refresh", command=self.refresh_drives).pack(side="left")
         ttk.Label(row, text="   Or recover from:").pack(side="left")
         ttk.Button(row, text="iPhone/iPad backup\u2026", command=self.pick_ios).pack(side="left", padx=self.px(4))
         ttk.Button(row, text="Disk image file\u2026", command=self.pick_image_source).pack(side="left")
@@ -4903,8 +4907,8 @@ class App:
         self.drives = describe_drives()
         self.root.configure(cursor="")
         for i, d in enumerate(self.drives):
-            vols = ", ".join(("%s %s" % ((v["letter"] + ":") if len(v["letter"]) == 1 else v["letter"],
-                                         v["label"] or v["fs"])).strip() for v in d["volumes"][:4])
+            vols = ", ".join(" ".join(x for x in ((v["letter"] + ":") if len(v["letter"]) == 1 else v["letter"],
+                                                  v["label"] or v["fs"]) if x) for v in d["volumes"][:4])
             if not vols:
                 vols = tr("nothing this computer can read")
             name = d["name"] + (("   " + tr("[your system drive]")) if d["system"] else "")
