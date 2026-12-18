@@ -46,10 +46,12 @@ Examples (Linux / macOS)
 """
 
 import argparse
+import bisect
 import csv
 import operator
 import os
 import re
+import struct
 import subprocess
 import sys
 import time
@@ -3902,6 +3904,99 @@ class LvmVolume(MappedSource):
         return out
 
 
+class ThinPool:
+    """An LVM thin pool: device-mapper thin metadata (btrees in the _tmeta volume) maps each thin
+    volume's blocks onto the _tdata volume."""
+    MAGIC = 27022010
+
+    def __init__(self, meta, data, chunk_sectors=0):
+        self.meta, self.data = meta, data
+        sb = meta.read(0, 4096)
+        if len(sb) < 512 or u64(sb, 32) != self.MAGIC:
+            raise ValueError("the thin pool's metadata is unreadable")
+        self.map_root = u64(sb, 320)
+        self.block = (u32(sb, 336) or chunk_sectors or 128) * 512
+        self.nodes = {}
+        self.dev_roots = {}
+        for k, v in self._walk(self.map_root):
+            self.dev_roots[k] = v
+
+    def _node(self, blk):
+        nd = self.nodes.get(blk)
+        if nd is None:
+            b = self.meta.read(blk * 4096, 4096)
+            if len(b) < 32:
+                raise ValueError("thin metadata block %d unreadable" % blk)
+            flags, nr, mx, vs = u32(b, 4), u32(b, 16), u32(b, 20), u32(b, 24)
+            if u64(b, 8) != blk or not flags & 3 or nr > mx or 32 + mx * (8 + vs) > 4096 or vs < 8:
+                raise ValueError("thin metadata block %d is damaged" % blk)
+            keys = list(struct.unpack_from("<%dQ" % nr, b, 32))
+            vo = 32 + 8 * mx
+            vals = [u64(b, vo + i * vs) for i in range(nr)]
+            nd = (bool(flags & 2), keys, vals)
+            if len(self.nodes) > 8192:
+                self.nodes.clear()
+            self.nodes[blk] = nd
+        return nd
+
+    def _walk(self, root, depth=0):
+        leaf, keys, vals = self._node(root)
+        if leaf:
+            yield from zip(keys, vals)
+        elif depth < 12:
+            for v in vals:
+                yield from self._walk(v, depth + 1)
+
+    def lookup(self, dev, vblock):
+        """(data block or None, how many following virtual blocks map contiguously, at least 1)."""
+        root = self.dev_roots.get(dev)
+        if root is None:
+            return None, 1
+        blk = root
+        for _ in range(12):
+            leaf, keys, vals = self._node(blk)
+            i = bisect.bisect_right(keys, vblock) - 1
+            if not leaf:
+                if i < 0:
+                    return None, 1
+                blk = vals[i]
+                continue
+            if i < 0 or keys[i] != vblock:
+                nxt = keys[i + 1] - vblock if i + 1 < len(keys) else 1
+                return None, max(1, nxt)
+            d0 = vals[i] >> 24
+            run = 1
+            while i + run < len(keys) and keys[i + run] == vblock + run and vals[i + run] >> 24 == d0 + run:
+                run += 1
+            return d0, run
+        return None, 1
+
+
+class ThinVolume(MappedSource):
+    def __init__(self, pool, dev, size, label):
+        if dev not in pool.dev_roots:
+            raise ValueError("its block map isn't in the thin pool's metadata")
+        self.pool, self.dev = pool, dev
+        MappedSource.__init__(self, size, label)
+        self.members = getattr(pool.data, "members", [])
+        self.missing = getattr(pool.data, "missing", [])
+
+    def pieces(self, off, n):
+        out = []
+        bs = self.pool.block
+        while n > 0:
+            vb, w = divmod(off, bs)
+            db, run = self.pool.lookup(self.dev, vb)
+            k = min(n, run * bs - w)
+            if db is None:
+                out.append((None, off, k))                  # never written: reads as zeros
+            else:
+                out.append((self.pool.data, db * bs + w, k))
+            off += k
+            n -= k
+        return out
+
+
 def lvm_volumes(pv_list):
     """pv_list: [(source, uuid, metadata text)] -> [(LvmVolume or None, message)]."""
     groups = {}
@@ -3922,14 +4017,50 @@ def lvm_volumes(pv_list):
             src = g["pvs"].get(str(pv.get("id", "")).replace("-", ""))
             if src is not None:
                 pvs[pvname] = (src, pv.get("pe_start", 2048) * 512)
-        for lvname, lv in vg.get("logical_volumes", {}).items():
-            if not isinstance(lv, dict):
+        lvs = {k: v for k, v in vg.get("logical_volumes", {}).items() if isinstance(v, dict)}
+        plain, hidden = {}, set()
+        for lvname, lv in lvs.items():
+            if lv.get("segment1", {}).get("type") in ("striped", "linear"):
+                try:
+                    plain[lvname] = LvmVolume(vg, lvname, lv, pvs)
+                except ValueError:
+                    pass
+        pools = {}
+        for lvname, lv in lvs.items():
+            seg = lv.get("segment1", {})
+            if seg.get("type") != "thin-pool":
                 continue
-            status = lv.get("status", [])
-            if "VISIBLE" not in status and lv.get("segment1", {}).get("type") not in (None, "striped", "linear"):
+            hidden.update((seg.get("metadata"), seg.get("pool"), "lvol0_pmspare"))
+            meta, data = plain.get(seg.get("metadata")), plain.get(seg.get("pool"))
+            if meta is None or data is None:
+                out.append((None, "thin pool %s/%s: its metadata or data volume can't be read" % (g["name"], lvname)))
                 continue
             try:
-                v = LvmVolume(vg, lvname, lv, pvs)
+                pools[lvname] = ThinPool(meta, data, seg.get("chunk_size", 0))
+            except (ValueError, struct.error) as e:
+                out.append((None, "thin pool %s/%s: %s" % (g["name"], lvname, e)))
+        for lvname, lv in lvs.items():
+            status = lv.get("status", [])
+            typ = lv.get("segment1", {}).get("type")
+            if lvname in hidden or typ == "thin-pool":
+                continue
+            if "VISIBLE" not in status and typ not in (None, "striped", "linear"):
+                continue
+            if typ == "thin":
+                seg = lv["segment1"]
+                pool = pools.get(seg.get("thin_pool"))
+                if pool is None:
+                    continue
+                size = seg.get("extent_count", 0) * vg.get("extent_size", 8192) * 512
+                try:
+                    v = ThinVolume(pool, seg.get("device_id"), size, "LVM thin '%s/%s'" % (g["name"], lvname))
+                except ValueError as e:
+                    out.append((None, "volume %s/%s: %s" % (g["name"], lvname, e)))
+                    continue
+                out.append((v, ""))
+                continue
+            try:
+                v = plain.get(lvname) or LvmVolume(vg, lvname, lv, pvs)
             except ValueError as e:
                 out.append((None, "volume %s/%s: %s" % (g["name"], lvname, e)))
                 continue

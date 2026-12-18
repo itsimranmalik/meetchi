@@ -8,7 +8,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Tools
-        run: sudo apt-get update -q && sudo apt-get install -y -q mdadm lvm2 btrfs-progs xfsprogs gdisk zstd
+        run: sudo apt-get update -q && sudo apt-get install -y -q mdadm lvm2 btrfs-progs xfsprogs gdisk zstd thin-provisioning-tools
       - name: Build NAS disks and recover them
         run: sudo bash tests/nas_build.sh || true
       - name: Save results to a branch

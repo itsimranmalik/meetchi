@@ -76,6 +76,19 @@ mkfs.ext4 -q /dev/md17 && mount /dev/md17 /mnt/v && python3 tests/nas_populate.p
 done_with
 test_it linear $O/lin.json $W/lina.img $W/linb.img
 
+# 9. LVM thin pool over two disks: an ext4 thin volume and an XFS thin volume, plus a thin snapshot
+a=$(disk tpa 260M); b=$(disk tpb 260M)
+pvcreate -q $a $b && vgcreate -q vgthin $a $b
+lvcreate -q -y --type thin-pool -l 90%FREE -n pool vgthin
+lvcreate -q -y -V 300M -T vgthin/pool -n home && lvcreate -q -y -V 400M -T vgthin/pool -n media
+mkfs.ext4 -q /dev/vgthin/home && mount /dev/vgthin/home /mnt/v && python3 tests/nas_populate.py /mnt/v $O/thin-home.json plain; umount /mnt/v
+lvcreate -q -y -s -n home_snap vgthin/home
+mkfs.xfs -q -f /dev/vgthin/media && mount /dev/vgthin/media /mnt/v && python3 tests/nas_populate.py /mnt/v $O/thin-media.json many; umount /mnt/v
+lvs -a vgthin > $O/thin-lvs.txt 2>&1
+done_with
+test_it lvm-thin-home $O/thin-home.json $W/tpa.img $W/tpb.img
+echo "lvm-thin-media: $(python3 $PWD/tests/nas_verify.py $O/thin-media.json $W/r-lvm-thin-home)" | tee -a $O/results.txt
+
 cat $O/results.txt
 cd $W && for f in *.img; do gzip -1 -c $f > $O/$f.gz; done
 ls -la $O
