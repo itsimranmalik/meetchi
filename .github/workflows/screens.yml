@@ -21,9 +21,9 @@ jobs:
       - run: python -m pip install pillow
       - name: Take screenshots
         run: |
-          python tests/ci_screens.py ta light screens
-          python tests/ci_screens.py ta dark screens
-          python tests/ci_screens.py en light screens
+          python tests/ci_screens.py ar light screens
+          python tests/ci_screens.py ur light screens
+          python tests/ci_screens.py hi dark screens
       - name: Save them to a branch
         shell: bash
         run: |
