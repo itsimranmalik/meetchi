@@ -1,5 +1,27 @@
 # Changelog
 
+## 1.6
+
+A new window that takes you through recovery one step at a time.
+
+* **Steps:** Drive → Options → Scan → Choose files → Done, with Back and Next buttons and plain-language explanations. Rarely needed options are under "Advanced".
+* **Drive list:** drives show their name, the volumes on them (for example `E: My Passport (exFAT)`), size, used space, type (USB HDD, NVMe SSD) and health. Your system drive is marked. Drives the computer can't read, such as NAS, Mac or Linux drives, say so.
+* **Saving to the wrong drive is blocked:** Meetchi refuses a save folder, or a drive copy, on the drive being recovered.
+* **Results browser:**
+  * a folder tree
+  * tabs for Photos, Videos, Documents, Music and more, each with counts
+  * search, and filters for "still there", "deleted" and "hide damaged"
+  * sortable columns and tick boxes
+  * a preview pane: photos are shown, text files show their first lines, and any file can be opened in its usual app before you recover it
+* **Finish screen:** totals, a breakdown by type, and a list of files that may be damaged, with buttons to open the folder or start again.
+* **Long jobs:**
+  * the computer is kept awake during recovery
+  * a notification appears when the job finishes
+  * an unfinished job is offered again next time Meetchi opens
+  * Stop can be followed by Continue
+* **Sharp text on high-resolution Windows screens.**
+* The apps now include Pillow, so JPEG and other photo previews work.
+
 ## 1.5
 
 * iPhone and iPad backups: Meetchi can now get photos, videos, WhatsApp media, message attachments, voice memos and app documents out of a backup made by iTunes or Finder.

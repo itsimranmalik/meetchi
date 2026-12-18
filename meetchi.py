@@ -54,7 +54,7 @@ import sys
 import time
 from collections import OrderedDict
 
-VERSION = "1.5"
+VERSION = "1.6"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -3768,10 +3768,275 @@ def read_reports(outdir):
     return rows
 
 
+def config_dir():
+    if IS_WIN:
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    elif sys.platform == "darwin":
+        base = os.path.expanduser("~/Library/Application Support")
+    else:
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    d = os.path.join(base, "Meetchi")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except OSError:
+        pass
+    return d
+
+
+def category_of(name):
+    ext = os.path.splitext(name)[1].lower().lstrip(".")
+    for cat in ("photos", "videos", "music", "documents", "archives", "email"):
+        if ext in EXT_GROUPS[cat].split(","):
+            return cat
+    return "other"
+
+
+# ---- drives, described the way people recognise them
+
+def _ps(script, timeout=90):
+    r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, text=True,
+                       timeout=timeout, creationflags=0x08000000)
+    return r.stdout
+
+
+WIN_DRIVES_PS = r"""
+$pd = @{}; Get-PhysicalDisk | ForEach-Object { $pd[[string]$_.DeviceId] = $_ }
+@(Get-Disk | ForEach-Object {
+  $d = $_; $p = $pd[[string]$d.Number]
+  $vols = @(Get-Partition -DiskNumber $d.Number -ErrorAction SilentlyContinue | ForEach-Object {
+    $v = $null
+    if ($_.DriveLetter) { $v = Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue }
+    [pscustomobject]@{ Letter = [string]$_.DriveLetter; Size = $_.Size; Label = [string]$v.FileSystemLabel;
+                       FS = [string]$v.FileSystem; Free = $v.SizeRemaining }
+  })
+  [pscustomobject]@{ Number = $d.Number; Name = [string]$d.FriendlyName; Size = $d.Size; Bus = [string]$d.BusType;
+                     Media = [string]$p.MediaType; Health = [string]$d.HealthStatus;
+                     System = [bool]($d.IsSystem -or $d.IsBoot); Vols = $vols }
+}) | ConvertTo-Json -Depth 4
+"""
+
+
+def _drive(path, name, size, kind="", health="", system=False, volumes=None, used=None):
+    return {"path": path, "name": name or "Unknown drive", "size": size or 0, "kind": kind, "health": health,
+            "system": system, "volumes": volumes or [], "used": used}
+
+
+def describe_drives():
+    """Drives with names, letters, labels, used space, type and health, best effort per system."""
+    import json
+    out = []
+    try:
+        if IS_WIN:
+            data = json.loads(_ps(WIN_DRIVES_PS) or "[]")
+            if isinstance(data, dict):
+                data = [data]
+            for d in sorted(data, key=lambda x: int(x.get("Number") or 0)):
+                vols, used = [], 0
+                for v in d.get("Vols") or []:
+                    if v.get("Letter") or v.get("Label"):
+                        vols.append({"letter": (v.get("Letter") or "").strip(), "label": v.get("Label") or "",
+                                     "fs": v.get("FS") or "", "size": v.get("Size") or 0, "free": v.get("Free")})
+                    if v.get("Free") is not None and v.get("Size"):
+                        used += max(0, int(v["Size"]) - int(v["Free"]))
+                media = d.get("Media") or ""
+                kind = " ".join(x for x in (d.get("Bus"), media) if x and x not in ("Unspecified", "Unknown"))
+                out.append(_drive("\\\\.\\PhysicalDrive%s" % d.get("Number"), d.get("Name"), int(d.get("Size") or 0),
+                                  kind, d.get("Health") or "", bool(d.get("System")), vols, used or None))
+        elif sys.platform == "darwin":
+            import plistlib
+            lst = plistlib.loads(subprocess.run(["diskutil", "list", "-plist"], capture_output=True,
+                                                timeout=60).stdout)
+            for disk in lst.get("AllDisksAndPartitions", []):
+                ident = disk.get("DeviceIdentifier", "")
+                try:
+                    info = plistlib.loads(subprocess.run(["diskutil", "info", "-plist", ident], capture_output=True,
+                                                         timeout=60).stdout)
+                except Exception:
+                    info = {}
+                if info.get("VirtualOrPhysical") == "Virtual" or "synthesized" in str(info.get("DeviceTreePath", "")):
+                    continue
+                vols = [{"letter": "", "label": p.get("VolumeName", ""), "fs": p.get("Content", ""),
+                         "size": p.get("Size", 0), "free": None}
+                        for p in disk.get("Partitions", []) if p.get("VolumeName")]
+                kind = " ".join(x for x in (info.get("BusProtocol"), "SSD" if info.get("SolidState") else "")
+                                if x)
+                out.append(_drive("/dev/r" + ident, info.get("MediaName") or ident, disk.get("Size", 0), kind,
+                                  info.get("SMARTStatus", ""), bool(info.get("Internal")) and ident == "disk0", vols))
+        else:
+            cols = "NAME,SIZE,MODEL,TRAN,TYPE,FSTYPE,LABEL,MOUNTPOINT,ROTA,FSUSED"
+            r = subprocess.run(["lsblk", "-J", "-b", "-o", cols], capture_output=True, text=True, timeout=60)
+            if r.returncode:
+                r = subprocess.run(["lsblk", "-J", "-b", "-o", cols.rsplit(",", 1)[0]], capture_output=True,
+                                   text=True, timeout=60)
+            for d in json.loads(r.stdout or "{}").get("blockdevices", []):
+                if d.get("type") != "disk" or not int(d.get("size") or 0) or \
+                        d["name"].startswith(("zram", "loop", "ram")):
+                    continue
+                vols, used, system = [], 0, False
+                for c in d.get("children") or []:
+                    mp = c.get("mountpoint") or ""
+                    system = system or mp in ("/", "/boot", "/boot/efi")
+                    if c.get("label") or mp or c.get("fstype"):
+                        vols.append({"letter": mp, "label": c.get("label") or "", "fs": c.get("fstype") or "",
+                                     "size": int(c.get("size") or 0), "free": None})
+                    used += int(c.get("fsused") or 0)
+                rota = d.get("rota")
+                kind = " ".join(x for x in ((d.get("tran") or "").upper(),
+                                            "SSD" if rota in (False, "0", 0) else "HDD") if x)
+                out.append(_drive("/dev/" + d["name"], (d.get("model") or "").strip() or d["name"],
+                                  int(d.get("size") or 0), kind, "", system, vols, used or None))
+    except Exception:
+        out = []
+    if not out:
+        out = [_drive(p, desc, size) for p, desc, size in list_disks()]
+    return out
+
+
+def disk_of_path(path):
+    """Physical drive a folder is on, in the same form as describe_drives() paths, or None."""
+    p = os.path.abspath(path)
+    while not os.path.exists(p) and os.path.dirname(p) != p:
+        p = os.path.dirname(p)
+    try:
+        if IS_WIN:
+            letter = os.path.splitdrive(p)[0].rstrip(":")
+            if len(letter) != 1:
+                return None                         # network share
+            n = _ps("(Get-Partition -DriveLetter %s).DiskNumber" % letter, 30).strip()
+            return "\\\\.\\PhysicalDrive%s" % n if n.isdigit() else None
+        if sys.platform == "darwin":
+            import plistlib
+            dev = subprocess.run(["df", "-P", p], capture_output=True, text=True).stdout.splitlines()[-1].split()[0]
+            info = plistlib.loads(subprocess.run(["diskutil", "info", "-plist", dev], capture_output=True).stdout)
+            whole = info.get("ParentWholeDisk", "")
+            stores = info.get("APFSPhysicalStores") or []
+            if stores:
+                pstore = stores[0].get("APFSPhysicalStore", "")
+                whole = re.sub(r"s\d+$", "", pstore) or whole
+            return "/dev/r" + whole if whole else None
+        st = os.stat(p)
+        sysp = os.path.realpath("/sys/dev/block/%d:%d" % (os.major(st.st_dev), os.minor(st.st_dev)))
+        if os.path.exists(os.path.join(sysp, "partition")):
+            sysp = os.path.dirname(sysp)
+        return "/dev/" + os.path.basename(sysp) if os.path.exists(sysp) else None
+    except Exception:
+        return None
+
+
+def same_disk(source, dest):
+    """True when the destination folder is on the drive being recovered."""
+    if not source or not is_device(source):
+        return False
+    d = disk_of_path(dest)
+    if not d:
+        return False
+    src = source
+    if IS_WIN and re.match(r"^\\\\\.\\[A-Za-z]:$", src):
+        n = _ps("(Get-Partition -DriveLetter %s).DiskNumber" % src[4], 30).strip()
+        src = "\\\\.\\PhysicalDrive%s" % n
+    norm = lambda x: x.replace("/dev/rdisk", "/dev/disk").lower()
+    return norm(src) == norm(d)
+
+
+# ---- keeping the computer awake, and telling the user when it's done
+
+class Awake:
+    def __init__(self):
+        self.proc = None
+
+    def start(self):
+        try:
+            if IS_WIN:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
+            elif sys.platform == "darwin":
+                self.proc = subprocess.Popen(["caffeinate", "-i", "-w", str(os.getpid())])
+            else:
+                import shutil
+                if shutil.which("systemd-inhibit"):
+                    self.proc = subprocess.Popen(["systemd-inhibit", "--what=idle:sleep", "--who=Meetchi",
+                                                  "--why=Recovering files", "--mode=block", "sleep", "infinity"],
+                                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            self.proc = None
+
+    def stop(self):
+        try:
+            if IS_WIN:
+                import ctypes
+                ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+            if self.proc:
+                self.proc.terminate()
+        except Exception:
+            pass
+        self.proc = None
+
+
+def notify(root, title, text):
+    try:
+        root.bell()
+        if IS_WIN:
+            import ctypes
+            ctypes.windll.user32.FlashWindow(int(root.wm_frame(), 16), True)
+        elif sys.platform == "darwin":
+            subprocess.Popen(["osascript", "-e", 'display notification "%s" with title "%s"' % (
+                text.replace('"', "'"), title.replace('"', "'"))])
+        else:
+            import shutil
+            if shutil.which("notify-send"):
+                subprocess.Popen(["notify-send", title, text])
+    except Exception:
+        pass
+
+
+def summarise(dest):
+    """Counts from every report in the results folder, for the finish screen."""
+    s = {"files": 0, "bytes": 0, "damaged": [], "cats": {}, "carved": 0}
+    reports = []
+    try:
+        reports = [os.path.join(dest, n) for n in os.listdir(dest) if n.endswith("_report.csv")]
+    except OSError:
+        pass
+    carve = os.path.join(dest, "Carved", "carve_report.csv")
+    if os.path.exists(carve):
+        reports.append(carve)
+    for rp in reports:
+        with open(rp, encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                saved = r.get("Saved as", r.get("File", ""))
+                if not saved or saved.startswith("FAILED"):
+                    continue
+                path = r.get("Path") or r.get("File") or ""
+                try:
+                    size = int(r.get("Size") or 0)
+                except ValueError:
+                    size = 0
+                s["files"] += 1
+                s["bytes"] += size
+                if rp == carve:
+                    s["carved"] += 1
+                cat = category_of(path)
+                c = s["cats"].setdefault(cat, [0, 0])
+                c[0] += 1
+                c[1] += size
+                if r.get("Condition", "good") != "good":
+                    s["damaged"].append((path, r.get("Condition", "")))
+    return s
+
+
 def run_gui():
     import tkinter as tk
     from tkinter import ttk, filedialog, messagebox
 
+    if IS_WIN:
+        try:                                  # crisp text on high-resolution screens
+            import ctypes
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(1)
+            except Exception:
+                ctypes.windll.user32.SetProcessDPIAware()
+        except Exception:
+            pass
     if IS_WIN and not is_admin():
         import ctypes
         args = worker_command(["gui"])
@@ -3783,172 +4048,218 @@ def run_gui():
     root.mainloop()
 
 
-class App:
-    TYPES = [("All files", None), ("Photos", "photos"), ("Videos", "videos"), ("Documents", "documents"),
-             ("Music", "music"), ("Archives", "archives"), ("Email", "email")]
+TEAL, TEAL_DARK, AMBER, RED, GREEN, GREY = "#12707A", "#0A3A42", "#F5A524", "#B3261E", "#2E7D32", "#8A8A8A"
+STEPS = [("source", "Drive"), ("options", "Options"), ("run", "Scan"), ("results", "Choose files"), ("finish", "Done")]
+CATS = [("all", "All"), ("photos", "Photos"), ("videos", "Videos"), ("documents", "Documents"),
+        ("music", "Music"), ("archives", "Archives"), ("email", "Email"), ("other", "Other")]
 
+
+class App:
     def __init__(self, root, tk, ttk, filedialog, messagebox):
-        self.root, self.tk, self.ttk = root, tk, ttk
-        self.fd, self.mb = filedialog, messagebox
+        self.root, self.tk, self.ttk, self.fd, self.mb = root, tk, ttk, filedialog, messagebox
         root.title("Meetchi %s" % VERSION)
         try:
             self.icon = tk.PhotoImage(data=ICON_PNG)
             root.iconphoto(True, self.icon)
         except Exception:
-            pass
-        root.minsize(780, 560)
-        style = ttk.Style()
-        if not IS_WIN and sys.platform != "darwin" and "clam" in style.theme_names():
-            style.theme_use("clam")
-        style.configure("Title.TLabel", font=("TkDefaultFont", 18, "bold"), foreground="#0A3A42")
-        style.configure("Big.TButton", padding=(14, 6))
-        style.configure("Green.Horizontal.TProgressbar", background="#12707A", troughcolor="#e6e6e6")
+            self.icon = None
+        self.s = max(1.0, root.winfo_fpixels("1i") / 96.0)
+        st = self.style = ttk.Style()
+        if not IS_WIN and sys.platform != "darwin" and "clam" in st.theme_names():
+            st.theme_use("clam")
+        st.configure("Title.TLabel", font=("TkDefaultFont", 17, "bold"), foreground=TEAL_DARK)
+        st.configure("H.TLabel", font=("TkDefaultFont", 13, "bold"), foreground=TEAL_DARK)
+        st.configure("Big.TLabel", font=("TkDefaultFont", 20, "bold"), foreground=TEAL_DARK)
+        st.configure("Muted.TLabel", foreground="#555555")
+        st.configure("Warn.TLabel", foreground=RED)
+        st.configure("Step.TLabel", foreground=GREY)
+        st.configure("StepOn.TLabel", foreground=TEAL, font=("TkDefaultFont", 10, "bold"))
+        st.configure("Big.TButton", padding=(self.px(16), self.px(7)))
+        st.configure("Teal.Horizontal.TProgressbar", background=TEAL, troughcolor="#e6e6e6")
+        st.configure("Treeview", rowheight=self.px(22))
+        root.minsize(self.px(820), self.px(600))
+
         self.job = None
         self.queue = []
-        self.mode = tk.StringVar(value="recover")
+        self.awake = Awake()
+        self.source, self.source_size, self.source_kind, self.source_desc = None, 0, "disk", ""
         self.dest = tk.StringVar()
         self.image_path = tk.StringVar()
+        self.behaviour = tk.StringVar(value="ok")
         self.deleted_only = tk.BooleanVar(value=False)
         self.deep = tk.BooleanVar(value=False)
-        self.type_vars = {k: tk.BooleanVar(value=(k is None)) for _, k in self.TYPES}
-        self.source = None
-        self.source_size = 0
-        self.source_kind = "disk"
-        self.disk_rows = {}
+        self.straight = tk.BooleanVar(value=False)
+        self.type_vars = {k: tk.BooleanVar(value=(k is None)) for k in
+                          (None, "photos", "videos", "documents", "music", "archives", "email")}
+        self.drives = []
+        self.work = None
+        self.step = None
+        self.dest.trace_add("write", lambda *a: self.step == "options" and self.check_dest())
 
-        m = ttk.Frame(root, padding=14)
-        m.pack(fill="both", expand=True)
-        head = ttk.Frame(m)
-        head.pack(anchor="w", fill="x")
-        try:
-            self.head_icon = tk.PhotoImage(data=ICON_PNG)
-            ttk.Label(head, image=self.head_icon).pack(side="left", padx=(0, 10))
-        except Exception:
-            pass
+        outer = ttk.Frame(root, padding=(self.px(16), self.px(12)))
+        outer.pack(fill="both", expand=True)
+        head = ttk.Frame(outer)
+        head.pack(fill="x")
+        if self.icon:
+            ttk.Label(head, image=self.icon).pack(side="left", padx=(0, self.px(10)))
         ht = ttk.Frame(head)
         ht.pack(side="left")
         ttk.Label(ht, text="Meetchi", style="Title.TLabel").pack(anchor="w")
-        ttk.Label(ht, text="Recover files from hard drives, SSDs, USB sticks and memory cards").pack(anchor="w")
-        ttk.Label(m, wraplength=860, foreground="#a33", text=(
-            "If the drive clicks, grinds or does not spin, stop and use a professional recovery service. "
-            "Never format or initialise the drive. Save recovered files to a different drive. "
-            "This program only reads the drive you recover from.")).pack(anchor="w", pady=(2, 8))
+        ttk.Label(ht, text="Recover files from hard drives, SSDs, USB sticks, memory cards and iPhone backups",
+                  style="Muted.TLabel").pack(anchor="w")
+        self.stepbar = ttk.Frame(outer)
+        self.stepbar.pack(fill="x", pady=(self.px(10), self.px(6)))
+        ttk.Separator(outer).pack(fill="x")
+        self.body = ttk.Frame(outer)
+        self.body.pack(fill="both", expand=True, pady=(self.px(10), 0))
+        ttk.Separator(outer).pack(fill="x", pady=(self.px(8), 0))
+        self.nav = ttk.Frame(outer)
+        self.nav.pack(fill="x", pady=(self.px(8), 0))
 
-        f1 = ttk.LabelFrame(m, text=" 1. Drive to recover from ", padding=8)
-        f1.pack(fill="x")
-        self.disks = ttk.Treeview(f1, columns=("size", "desc", "path"), show="headings", height=4,
-                                  selectmode="browse")
-        for col, text, w in (("size", "Size", 90), ("desc", "Drive", 440), ("path", "Device", 220)):
-            self.disks.heading(col, text=text)
-            self.disks.column(col, width=w, stretch=(col == "desc"))
-        self.disks.pack(fill="x")
-        self.disks.bind("<<TreeviewSelect>>", self.on_disk)
-        b1 = ttk.Frame(f1)
-        b1.pack(fill="x", pady=(6, 0))
-        ttk.Button(b1, text="Refresh list", command=self.refresh_disks).pack(side="left")
-        ttk.Button(b1, text="Use an image file instead...", command=self.pick_image_source).pack(side="left", padx=6)
-        if IS_WIN:
-            ttk.Button(b1, text="Use a drive letter...", command=self.pick_letter).pack(side="left")
-        ttk.Button(b1, text="iPhone/iPad backup...", command=self.pick_ios).pack(side="left", padx=6)
-        self.source_label = ttk.Label(b1, text="No drive selected")
-        self.source_label.pack(side="left", padx=10)
+        self.show("source")
+        root.update_idletasks()
+        w = max(self.px(960), root.winfo_reqwidth())
+        h = min(max(self.px(700), root.winfo_reqheight()), root.winfo_screenheight() - self.px(80))
+        root.geometry("%dx%d" % (min(w, root.winfo_screenwidth() - 40), h))
+        root.after(400, self.offer_resume)
 
-        f2 = ttk.LabelFrame(m, text=" 2. Where to save recovered files ", padding=8)
-        f2.pack(fill="x", pady=8)
-        e = ttk.Entry(f2, textvariable=self.dest)
-        e.pack(side="left", fill="x", expand=True)
-        ttk.Button(f2, text="Choose folder...", command=self.pick_dest).pack(side="left", padx=6)
-        self.free_label = ttk.Label(f2, text="")
-        self.free_label.pack(side="left")
-        self.dest.trace_add("write", lambda *a: self.update_free())
+    def px(self, n):
+        return int(n * getattr(self, "s", 1.0))
 
-        f3 = ttk.LabelFrame(m, text=" 3. What to do ", padding=8)
-        f3.pack(fill="x")
-        for val, text in (("preview", "Show me what can be recovered first (copies nothing, then pick files)"),
-                          ("recover", "Recover files now  (drive works, files are missing or deleted, or shows as RAW)"),
-                          ("image", "Clone the drive to an image first  (drive is slow, freezes or has read errors)")):
-            ttk.Radiobutton(f3, text=text, value=val, variable=self.mode,
-                            command=self.on_mode).pack(anchor="w")
-        self.img_row = ttk.Frame(f3)
-        ttk.Label(self.img_row, text="Image file:").pack(side="left", padx=(22, 4))
-        ttk.Entry(self.img_row, textvariable=self.image_path).pack(side="left", fill="x", expand=True)
-        ttk.Button(self.img_row, text="Save as...", command=self.pick_image_dest).pack(side="left", padx=6)
-        tf = ttk.Frame(f3)
-        tf.pack(fill="x", pady=(8, 0))
-        ttk.Label(tf, text="Files:").pack(side="left")
-        for text, key in self.TYPES:
-            ttk.Checkbutton(tf, text=text, variable=self.type_vars[key],
-                            command=lambda k=key: self.on_type(k)).pack(side="left", padx=4)
-        of = ttk.Frame(f3)
-        of.pack(fill="x", pady=(4, 0))
-        ttk.Checkbutton(of, text="Deleted files only", variable=self.deleted_only).pack(side="left")
-        ttk.Checkbutton(of, text="Also deep scan for files without names (slower)",
-                        variable=self.deep).pack(side="left", padx=16)
+    # ---------------------------------------------------------------- layout helpers
+    def clear(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
 
-        bf = ttk.Frame(m)
-        bf.pack(fill="x", pady=10)
-        self.start_btn = ttk.Button(bf, text="Start", style="Big.TButton", command=self.start)
-        self.start_btn.pack(side="left")
-        self.stop_btn = ttk.Button(bf, text="Stop", style="Big.TButton", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=6)
-        self.open_btn = ttk.Button(bf, text="Open results folder", command=self.open_results, state="disabled")
-        self.open_btn.pack(side="left")
-        if not is_admin() and not IS_WIN:
-            ttk.Label(bf, text="You will be asked for your password to read the drive.").pack(side="right")
+    def show(self, step):
+        self.step = step
+        self.clear(self.body)
+        self.clear(self.nav)
+        self.clear(self.stepbar)
+        names = [k for k, _ in STEPS]
+        cur = names.index(step)
+        for i, (k, label) in enumerate(STEPS):
+            if i:
+                self.ttk.Label(self.stepbar, text="  \u203a  ", style="Step.TLabel").pack(side="left")
+            self.ttk.Label(self.stepbar, text="%d  %s" % (i + 1, label),
+                           style="StepOn.TLabel" if i == cur else "Step.TLabel").pack(side="left")
+        getattr(self, "build_" + step)()
 
-        pf = ttk.LabelFrame(m, text=" Progress ", padding=8)
-        pf.pack(fill="both", expand=True)
-        self.phase = ttk.Label(pf, text="Ready.")
-        self.phase.pack(anchor="w")
-        self.bar = ttk.Progressbar(pf, maximum=100, style="Green.Horizontal.TProgressbar")
-        self.bar.pack(fill="x", pady=4)
-        self.detail = ttk.Label(pf, text="")
-        self.detail.pack(anchor="w")
-        lf = ttk.Frame(pf)
-        lf.pack(fill="both", expand=True, pady=(6, 0))
-        self.log = tk.Text(lf, height=7, wrap="word", state="disabled", font=("TkFixedFont", 9))
-        sb = ttk.Scrollbar(lf, command=self.log.yview)
-        self.log.configure(yscrollcommand=sb.set)
-        self.log.pack(side="left", fill="both", expand=True)
+    def nav_buttons(self, back=None, next_text=None, next_cmd=None, next_state="normal"):
+        if back:
+            self.ttk.Button(self.nav, text="\u2039  Back", command=back).pack(side="left")
+        if next_text:
+            self.next_btn = self.ttk.Button(self.nav, text=next_text, style="Big.TButton", command=next_cmd,
+                                            state=next_state)
+            self.next_btn.pack(side="right")
+
+    def say(self, text):
+        if getattr(self, "log", None) is not None and self.log.winfo_exists():
+            self.log.configure(state="normal")
+            self.log.insert("end", text if text.endswith("\n") else text + "\n")
+            self.log.see("end")
+            self.log.configure(state="disabled")
+        self.log_text = getattr(self, "log_text", "") + text + "\n"
+
+    # ---------------------------------------------------------------- step 1: drive
+    def build_source(self):
+        ttk = self.ttk
+        b = self.body
+        ttk.Label(b, text="Which drive are your files on?", style="H.TLabel").pack(anchor="w")
+        ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
+            "Connect the drive first. If it clicks, grinds or does not spin, stop here and use a professional "
+            "recovery service. If Windows offers to format the drive, always say no.")).pack(anchor="w",
+                                                                                         pady=(2, self.px(8)))
+        tf = ttk.Frame(b)
+        tf.pack(fill="both", expand=True)
+        cols = ("drive", "volumes", "size", "used", "kind", "health")
+        self.dtree = ttk.Treeview(tf, columns=cols, show="headings", selectmode="browse", height=7)
+        for c, t, w, st in (("drive", "Drive", 250, True), ("volumes", "Contains", 280, True),
+                            ("size", "Size", 80, False), ("used", "Used", 80, False),
+                            ("kind", "Type", 110, False), ("health", "Health", 90, False)):
+            self.dtree.heading(c, text=t, anchor="w")
+            self.dtree.column(c, width=self.px(w), stretch=st, anchor="w")
+        self.dtree.tag_configure("system", foreground=GREY)
+        self.dtree.tag_configure("bad", foreground=RED)
+        sb = ttk.Scrollbar(tf, command=self.dtree.yview)
+        self.dtree.configure(yscrollcommand=sb.set)
+        self.dtree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.on_mode()
-        self.refresh_disks()
-        root.update_idletasks()             # size the window to its contents, within the screen
-        h = min(root.winfo_reqheight() + 20, root.winfo_screenheight() - 80)
-        root.geometry("%dx%d" % (max(920, root.winfo_reqwidth()), h))
+        self.dtree.bind("<<TreeviewSelect>>", self.on_drive)
+        self.dtree.bind("<Double-1>", lambda e: self.source and self.show("options"))
+        row = ttk.Frame(b)
+        row.pack(fill="x", pady=self.px(8))
+        ttk.Button(row, text="\u21bb  Refresh", command=self.refresh_drives).pack(side="left")
+        ttk.Label(row, text="   Or recover from:").pack(side="left")
+        ttk.Button(row, text="iPhone/iPad backup\u2026", command=self.pick_ios).pack(side="left", padx=self.px(4))
+        ttk.Button(row, text="Disk image file\u2026", command=self.pick_image_source).pack(side="left")
+        if IS_WIN:
+            ttk.Button(row, text="Drive letter\u2026", command=self.pick_letter).pack(side="left",
+                                                                                   padx=self.px(4))
+        self.src_info = ttk.Label(b, text="", wraplength=self.px(880))
+        self.src_info.pack(anchor="w", pady=(self.px(4), 0))
+        self.nav_buttons(next_text="Next  \u203a", next_cmd=lambda: self.show("options"),
+                         next_state="normal" if self.source else "disabled")
+        self.refresh_drives()
+        if self.source:
+            self.src_info.configure(text="Selected: " + self.source_desc)
 
-    # ---- inputs
-    def refresh_disks(self):
-        self.disks.delete(*self.disks.get_children())
-        self.disk_rows = {}
-        for path, desc, size in list_disks():
-            iid = self.disks.insert("", "end", values=(human(size) if size else "", desc, path))
-            self.disk_rows[iid] = (path, size)
-        if not self.disk_rows:
-            self.say("No drives could be listed. Use 'Use an image file instead', or check permissions.")
+    def refresh_drives(self):
+        self.dtree.delete(*self.dtree.get_children())
+        self.root.configure(cursor="watch")
+        self.root.update_idletasks()
+        self.drives = describe_drives()
+        self.root.configure(cursor="")
+        for i, d in enumerate(self.drives):
+            vols = ", ".join(("%s %s" % ((v["letter"] + ":") if len(v["letter"]) == 1 else v["letter"],
+                                         v["label"] or v["fs"])).strip() for v in d["volumes"][:4])
+            if not vols:
+                vols = "nothing this computer can read"
+            name = d["name"] + ("   [your system drive]" if d["system"] else "")
+            health = d["health"] or "\u2014"
+            dot = "\u25cf " if d["health"] else ""
+            tags = ("system",) if d["system"] else ()
+            if d["health"] and d["health"].lower() not in ("healthy", "verified", "ok"):
+                tags = ("bad",)
+            self.dtree.insert("", "end", iid=str(i), values=(
+                name, vols, human(d["size"]) if d["size"] else "", human(d["used"]) if d["used"] else "",
+                d["kind"], dot + health), tags=tags)
+            if self.source == d["path"]:
+                self.dtree.selection_set(str(i))
 
-    def on_disk(self, _evt=None):
-        sel = self.disks.selection()
-        if sel:
-            self.source, self.source_size = self.disk_rows[sel[0]]
-            self.source_kind = "disk"
-            self.source_label.configure(text="Selected: %s" % self.source)
-            desc = self.disks.item(sel[0], "values")[1]
-            if "system drive" in desc:
-                self.say("Note: this is the drive Windows runs from. Save recovered files somewhere else, and "
-                         "expect it to be slower and less complete while Windows is using it.")
-            if any(k in desc for k in ("SSD", "NVMe")):
-                self.say("Note: this is an SSD. SSDs usually wipe deleted files within moments (TRIM), so "
-                         "deleted files are rarely recoverable. Existing files and damaged drives can be.")
+    def set_source(self, path, kind, desc, size=0):
+        self.source, self.source_kind, self.source_desc, self.source_size = path, kind, desc, size
+        self.src_info.configure(text="Selected: " + desc)
+        self.next_btn.configure(state="normal")
+
+    def on_drive(self, _e=None):
+        sel = self.dtree.selection()
+        if not sel:
+            return
+        d = self.drives[int(sel[0])]
+        desc = "%s (%s)" % (d["name"], human(d["size"])) if d["size"] else d["name"]
+        self.set_source(d["path"], "disk", desc, d["size"])
+        notes = []
+        if d["system"]:
+            notes.append("This is the drive your computer runs from. Recovery from it is slower and less "
+                         "complete while it is in use, and you must save files to a different drive.")
+        if "SSD" in d["kind"] or "NVMe" in d["kind"]:
+            notes.append("SSDs usually erase deleted files within moments (TRIM), so deleted files are rarely "
+                         "recoverable. Files on a damaged or unreadable SSD usually are.")
+        if d["health"] and d["health"].lower() not in ("healthy", "verified", "ok"):
+            notes.append("Windows reports this drive's health as '%s'. Choose 'It's slow, noisy or shows errors' "
+                         "on the next page." % d["health"])
+        self.src_info.configure(text="Selected: %s\n%s" % (desc, "\n".join(notes)))
 
     def pick_ios(self):
         roots = ios_backup_roots()
         found = find_ios_backups()
-        msg = ""
         if found:
-            msg = "Backups found on this computer:\n" + "\n".join(found[:5]) + "\n\n"
-        self.mb.showinfo("Meetchi", msg + "Choose the backup folder (or the Backup folder that holds several). "
-                         "It can also be a folder you recovered from another drive."
+            msg = "Backups found on this computer:\n" + "\n".join(found[:5]) + "\n\nChoose one of these folders, "
+        else:
+            msg = "Choose "
+        self.mb.showinfo("Meetchi", msg + "the backup folder, or the Backup folder that holds several. It can "
+                         "also be a backup you recovered from another drive."
                          + ("\n\nOn a Mac, give Meetchi Full Disk Access in System Settings > Privacy & "
                             "Security if the folder appears empty." if sys.platform == "darwin" else ""),
                          parent=self.root)
@@ -3956,12 +4267,17 @@ class App:
         if not p:
             return
         if not find_ios_backups(p):
-            self.mb.showwarning("Meetchi", "No iPhone or iPad backup was found in that folder. A backup folder "
-                                "contains a file called Manifest.plist.", parent=self.root)
+            self.mb.showwarning("Meetchi", "No iPhone or iPad backup was found there. A backup folder contains a "
+                                "file called Manifest.plist.", parent=self.root)
             return
-        self.disks.selection_remove(*self.disks.selection())
-        self.source, self.source_size, self.source_kind = p, 0, "ios"
-        self.source_label.configure(text="iPhone backup: %s" % p)
+        self.dtree.selection_remove(*self.dtree.selection())
+        self.set_source(p, "ios", "iPhone/iPad backup in " + p)
+
+    def pick_image_source(self):
+        p = self.fd.askopenfilename(title="Choose a disk image file")
+        if p:
+            self.dtree.selection_remove(*self.dtree.selection())
+            self.set_source(p, "image", "Disk image " + p, os.path.getsize(p))
 
     def pick_letter(self):
         from tkinter import simpledialog
@@ -3969,20 +4285,89 @@ class App:
             "Meetchi", "Drive letter to recover from (for example E).\n\n"
                        "Use this for a BitLocker drive after unlocking it in Windows.", parent=self.root)
         if letter and letter.strip()[:1].isalpha():
-            self.disks.selection_remove(*self.disks.selection())
-            self.source = "\\\\.\\%s:" % letter.strip()[0].upper()
-            self.source_size = 0
-            self.source_kind = "disk"
-            self.source_label.configure(text="Drive letter: %s" % self.source)
+            self.dtree.selection_remove(*self.dtree.selection())
+            L = letter.strip()[0].upper()
+            self.set_source("\\\\.\\%s:" % L, "disk", "Drive %s:" % L)
 
-    def pick_image_source(self):
-        p = self.fd.askopenfilename(title="Choose a disk image file")
-        if p:
-            self.disks.selection_remove(*self.disks.selection())
-            self.source = p
-            self.source_size = os.path.getsize(p)
-            self.source_kind = "image"
-            self.source_label.configure(text="Image: %s" % p)
+    # ---------------------------------------------------------------- step 2: options
+    def build_options(self):
+        ttk = self.ttk
+        b = self.body
+        ttk.Label(b, text="Recovering from: " + self.source_desc, style="Muted.TLabel").pack(anchor="w")
+        ttk.Label(b, text="Where should recovered files be saved?", style="H.TLabel").pack(anchor="w",
+                                                                                          pady=(self.px(8), 2))
+        r = ttk.Frame(b)
+        r.pack(fill="x")
+        ttk.Entry(r, textvariable=self.dest).pack(side="left", fill="x", expand=True)
+        ttk.Button(r, text="Choose folder\u2026", command=self.pick_dest).pack(side="left", padx=self.px(6))
+        self.dest_info = ttk.Label(b, text="")
+        self.dest_info.pack(anchor="w")
+        if not self.dest.get():
+            self.dest.set(os.path.join(os.path.expanduser("~"), "Meetchi recovered"))
+
+        ttk.Label(b, text="What are you looking for?", style="H.TLabel").pack(anchor="w", pady=(self.px(12), 2))
+        tf = ttk.Frame(b)
+        tf.pack(fill="x")
+        for text, key in (("Everything", None), ("Photos", "photos"), ("Videos", "videos"),
+                          ("Documents", "documents"), ("Music", "music"), ("Archives", "archives"),
+                          ("Email", "email")):
+            ttk.Checkbutton(tf, text=text, variable=self.type_vars[key],
+                            command=lambda k=key: self.on_type(k)).pack(side="left", padx=(0, self.px(10)))
+        if self.source_kind != "ios":
+            ttk.Checkbutton(b, text="Only files that were deleted", variable=self.deleted_only).pack(
+                anchor="w", pady=(self.px(4), 0))
+
+        if self.source_kind == "disk":
+            ttk.Label(b, text="How is the drive behaving?", style="H.TLabel").pack(anchor="w",
+                                                                                   pady=(self.px(12), 2))
+            ttk.Radiobutton(b, text="It works, but files are missing, deleted, or it shows as RAW / asks to be "
+                            "formatted", value="ok", variable=self.behaviour, command=self.on_behaviour).pack(anchor="w")
+            self.rb_fail = ttk.Radiobutton(b, text="It's slow, freezes, makes noises or shows read errors  "
+                                           "(Meetchi copies the whole drive first, then works on the copy)",
+                                           value="failing", variable=self.behaviour, command=self.on_behaviour)
+            self.rb_fail.pack(anchor="w")
+            self.img_row = ttk.Frame(b)
+            ttk.Label(self.img_row, text="Save the drive copy as:").pack(side="left", padx=(self.px(22), 4))
+            ttk.Entry(self.img_row, textvariable=self.image_path).pack(side="left", fill="x", expand=True)
+            ttk.Button(self.img_row, text="Choose\u2026", command=self.pick_image_dest).pack(side="left",
+                                                                                        padx=self.px(6))
+            self.img_note = ttk.Label(b, text="", style="Muted.TLabel")
+            self.on_behaviour()
+
+        self.adv_open = getattr(self, "adv_open", False)
+        self.adv_btn = ttk.Button(b, text="", command=self.toggle_adv)
+        self.adv_btn.pack(anchor="w", pady=(self.px(12), 0))
+        self.adv = ttk.Frame(b)
+        ttk.Checkbutton(self.adv, text="Recover everything straight away, without showing the list first",
+                        variable=self.straight).pack(anchor="w")
+        if self.source_kind != "ios":
+            ttk.Checkbutton(self.adv, text="Also run a deep scan for files whose names are lost (slow; finds "
+                            "photos, videos and documents by their content)", variable=self.deep).pack(anchor="w")
+        self.toggle_adv(initial=True)
+        self.check_dest()
+        self.nav_buttons(back=lambda: self.show("source"), next_text="Start scan  \u203a", next_cmd=self.start)
+
+    def toggle_adv(self, initial=False):
+        if not initial:
+            self.adv_open = not self.adv_open
+        self.adv_btn.configure(text=("\u25be  Advanced" if self.adv_open else "\u25b8  Advanced"))
+        if self.adv_open:
+            self.adv.pack(anchor="w", fill="x", padx=self.px(18), after=self.adv_btn)
+        else:
+            self.adv.pack_forget()
+
+    def on_behaviour(self):
+        if self.behaviour.get() == "failing":
+            if not self.image_path.get():
+                self.image_path.set(os.path.join(self.dest.get() or os.path.expanduser("~"), "drive copy.img"))
+            self.img_row.pack(fill="x", pady=(self.px(4), 0), after=self.rb_fail)
+            need = self.source_size
+            self.img_note.configure(text="The copy needs %s of free space, on a different healthy drive."
+                                    % (human(need) if need else "as much space as the drive"))
+            self.img_note.pack(anchor="w", padx=self.px(22), after=self.img_row)
+        else:
+            self.img_row.pack_forget()
+            self.img_note.pack_forget()
 
     def pick_dest(self):
         p = self.fd.askdirectory(title="Folder to save recovered files")
@@ -3990,20 +4375,24 @@ class App:
             self.dest.set(p)
 
     def pick_image_dest(self):
-        p = self.fd.asksaveasfilename(title="Save the drive image as", defaultextension=".img",
-                                      initialfile="drive.img")
+        p = self.fd.asksaveasfilename(title="Save the drive copy as", defaultextension=".img",
+                                      initialfile="drive copy.img")
         if p:
             self.image_path.set(p)
 
-    def update_free(self):
-        f = free_space(self.dest.get()) if self.dest.get().strip() else None
-        self.free_label.configure(text=("%s free" % human(f)) if f is not None else "")
-
-    def on_mode(self):
-        if self.mode.get() == "image":
-            self.img_row.pack(fill="x", pady=(4, 0), after=self.img_row.master.winfo_children()[2])
-        else:
-            self.img_row.pack_forget()
+    def check_dest(self):
+        dest = self.dest.get().strip()
+        if not dest:
+            self.dest_info.configure(text="", style="TLabel")
+            return True
+        if self.source_kind == "disk" and same_disk(self.source, dest):
+            self.dest_info.configure(text="This folder is on the drive you are recovering. Saving there would "
+                                     "overwrite the files you want back. Choose a folder on another drive.",
+                                     style="Warn.TLabel")
+            return False
+        f = free_space(dest)
+        self.dest_info.configure(text=("%s free there" % human(f)) if f is not None else "", style="Muted.TLabel")
+        return True
 
     def on_type(self, key):
         if key is None and self.type_vars[None].get():
@@ -4017,88 +4406,111 @@ class App:
 
     def filters(self):
         groups = [k for k, v in self.type_vars.items() if k is not None and v.get()]
-        args = []
-        if groups:
-            args += ["--ext", ",".join(groups)]
-        if self.deleted_only.get():
+        args = ["--ext", ",".join(groups)] if groups else []
+        if self.deleted_only.get() and self.source_kind != "ios":
             args.append("--deleted-only")
         return args
 
-    # ---- running
-    def say(self, text):
-        self.log.configure(state="normal")
-        self.log.insert("end", text if text.endswith("\n") else text + "\n")
-        self.log.see("end")
-        self.log.configure(state="disabled")
-
+    # ---------------------------------------------------------------- running
     def start(self):
-        if self.job:
-            return
-        src, dest = self.source, self.dest.get().strip()
-        if not src:
-            self.mb.showwarning("Meetchi", "Choose the drive (or image file) to recover from.")
-            return
+        dest = self.dest.get().strip()
         if not dest:
-            self.mb.showwarning("Meetchi", "Choose a folder to save the recovered files in.")
+            self.mb.showwarning("Meetchi", "Choose a folder to save the recovered files in.", parent=self.root)
             return
-        os.makedirs(dest, exist_ok=True)
+        if not self.check_dest():
+            self.mb.showerror("Meetchi", "Please choose a folder on a different drive from the one you are "
+                              "recovering.", parent=self.root)
+            return
+        try:
+            os.makedirs(dest, exist_ok=True)
+        except OSError as e:
+            self.mb.showerror("Meetchi", "Can't use that folder: %s" % e, parent=self.root)
+            return
+        src = self.source
         steps = []
         work = src
+        list_only = not self.straight.get()
         if self.source_kind == "ios":
-            groups = [k for k, v in self.type_vars.items() if k is not None and v.get()]
-            list_only = self.mode.get() == "preview"
-            args = ["ios-backup", src, dest] + (["--ext", ",".join(groups)] if groups else []) + \
-                (["--list-only"] if list_only else ["--resume"])
-            self.work, self.list_only = src, list_only
-            self.queue = [("Reading the iPhone backup" if list_only else "Copying from the iPhone backup",
-                           args, False)]
-            self.open_btn.configure(state="disabled")
-            self.next_step()
-            return
-        if self.mode.get() == "image":
-            img = self.image_path.get().strip()
-            if not img:
-                self.mb.showwarning("Meetchi", "Choose where to save the drive image.")
-                return
-            f = free_space(img)
-            if f is not None and self.source_size and f < self.source_size and not self.mb.askyesno(
-                    "Meetchi", "Only %s is free there but the image needs %s. Continue anyway?" % (
-                        human(f), human(self.source_size))):
-                return
-            steps.append(("Cloning the drive", ["image", src, img], True))
-            work = img
-        list_only = self.mode.get() == "preview"
-        rec = ["recover", work, dest] + self.filters() + (["--list-only"] if list_only else ["--resume"])
-        steps.append(("Looking for files" if list_only else "Recovering files", rec, is_device(work)))
-        if self.deep.get() and not list_only:
-            steps.append(("Deep scan", ["carve", work, os.path.join(dest, "Carved"), "--unallocated-only"],
+            steps.append(("Reading the iPhone backup", ["ios-backup", src, dest] + self.filters() +
+                          (["--list-only"] if list_only else ["--resume"]), False))
+        else:
+            if self.source_kind == "disk" and self.behaviour.get() == "failing":
+                img = self.image_path.get().strip()
+                if not img:
+                    self.mb.showwarning("Meetchi", "Choose where to save the drive copy.", parent=self.root)
+                    return
+                if same_disk(src, os.path.dirname(os.path.abspath(img))):
+                    self.mb.showerror("Meetchi", "The drive copy can't be saved on the drive being recovered.",
+                                      parent=self.root)
+                    return
+                f = free_space(img)
+                if f is not None and self.source_size and f < self.source_size and not self.mb.askyesno(
+                        "Meetchi", "Only %s is free there but the copy needs %s. Continue anyway?" % (
+                            human(f), human(self.source_size)), parent=self.root):
+                    return
+                steps.append(("Copying the drive (bad areas last)", ["image", src, img], True))
+                work = img
+            steps.append(("Looking for files" if list_only else "Recovering files",
+                          ["recover", work, dest] + self.filters() + (["--list-only"] if list_only else ["--resume"]),
                           is_device(work)))
-        self.work, self.list_only = work, list_only
+            if self.deep.get() and not list_only:
+                steps.append(("Deep scan", ["carve", work, os.path.join(dest, "Carved"), "--unallocated-only"],
+                              is_device(work)))
+        self.work = work
         self.queue = steps
-        self.open_btn.configure(state="disabled")
+        self.save_session()
+        self.show("run")
         self.next_step()
 
-    def run_selected(self, keys):
-        sel_file = os.path.join(self.dest.get().strip(), ".selection.txt")
-        with open(sel_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(keys) + "\n")
-        self.list_only = False
-        cmd = "ios-backup" if self.source_kind == "ios" else "recover"
-        self.queue = [("Recovering selected files", [cmd, self.work, self.dest.get().strip(),
-                                                     "--select", sel_file, "--resume"], is_device(self.work))]
-        self.next_step()
+    def build_run(self):
+        ttk, tk = self.ttk, self.tk
+        b = self.body
+        self.phase = ttk.Label(b, text="Starting\u2026", style="H.TLabel")
+        self.phase.pack(anchor="w")
+        self.bar = ttk.Progressbar(b, maximum=100, style="Teal.Horizontal.TProgressbar")
+        self.bar.pack(fill="x", pady=self.px(8))
+        self.detail = ttk.Label(b, text="")
+        self.detail.pack(anchor="w")
+        ttk.Label(b, style="Muted.TLabel", wraplength=self.px(880), text=(
+            "You can leave this running. Meetchi keeps the computer awake and lets you know when it's done. "
+            "If you stop it, it carries on from the same place next time.")).pack(anchor="w", pady=(self.px(6), 0))
+        self.log_btn = ttk.Button(b, text="\u25b8  Show details", command=self.toggle_log)
+        self.log_btn.pack(anchor="w", pady=(self.px(10), 0))
+        self.log_frame = ttk.Frame(b)
+        self.log = tk.Text(self.log_frame, height=10, wrap="word", state="disabled", font=("TkFixedFont", 9))
+        sb = ttk.Scrollbar(self.log_frame, command=self.log.yview)
+        self.log.configure(yscrollcommand=sb.set)
+        self.log.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        if getattr(self, "log_text", ""):
+            self.log.configure(state="normal")
+            self.log.insert("end", self.log_text)
+            self.log.configure(state="disabled")
+        self.log_open = False
+        self.stop_btn = ttk.Button(self.nav, text="Stop", style="Big.TButton", command=self.stop)
+        self.stop_btn.pack(side="right")
+
+    def toggle_log(self):
+        self.log_open = not self.log_open
+        self.log_btn.configure(text="\u25be  Hide details" if self.log_open else "\u25b8  Show details")
+        if self.log_open:
+            self.log_frame.pack(fill="both", expand=True, pady=(self.px(4), 0))
+            self.log.see("end")
+        else:
+            self.log_frame.pack_forget()
 
     def next_step(self):
         if not self.queue:
             return
         title, args, admin = self.queue.pop(0)
-        self.phase.configure(text=title + "...")
+        self.current = (title, args, admin)
+        if self.step != "run":
+            self.show("run")
+        self.phase.configure(text=title + "\u2026")
         self.bar.configure(value=0)
         self.detail.configure(text="")
         self.say("\n== %s ==" % title)
-        self.start_btn.configure(state="disabled")
-        self.stop_btn.configure(state="normal")
-        self.current = (title, args)
+        self.awake.start()
         self.job = Job(args, admin, lambda code: self.root.after(0, self.job_done, code))
         self.root.after(300, self.poll)
 
@@ -4110,158 +4522,510 @@ class App:
         if text:
             self.say(text.rstrip("\n"))
         st = job.read_status()
-        if st and "pct" in st:
+        if st and "pct" in st and self.step == "run":
             self.bar.configure(value=st["pct"])
             eta = time.strftime("%H:%M:%S", time.gmtime(min(st["eta"], 359999)))
-            self.detail.configure(text="%s   %.1f%%   %s of %s   %s/s   time left %s   %s" % (
-                st["label"], st["pct"], human(st["done"]), human(st["total"]), human(st["rate"]), eta,
-                st.get("extra", "")[:50]))
+            self.detail.configure(text="%.1f%%    %s of %s    %s/s    about %s left    %s" % (
+                st["pct"], human(st["done"]), human(st["total"]), human(st["rate"]), eta,
+                st.get("extra", "")[:60]))
         self.root.after(400, self.poll)
 
     def job_done(self, code):
         job, self.job = self.job, None
+        self.awake.stop()
         text = job.new_log() if job else ""
         if text:
             self.say(text.rstrip("\n"))
-        self.stop_btn.configure(state="normal" if self.queue and code == 0 else "disabled")
-        title, args = self.current
+        title, args, admin = self.current
+        dest = self.dest.get().strip()
         if code == 0 and self.queue:
+            self.save_session()
             self.next_step()
             return
-        self.start_btn.configure(state="normal")
-        self.stop_btn.configure(state="disabled")
-        dest = self.dest.get().strip()
         if code == 2:
-            self.phase.configure(text="Stopped. Press Start again to carry on where it left off.")
-        elif code == 3 and any(k in self.log.get("1.0", "end") for k in ("BitLocker encrypted", "LUKS encrypted")):
-            self.phase.configure(text="This drive is encrypted. Unlock it first, then recover from the unlocked drive.")
+            self.phase.configure(text="Stopped. Press Continue to carry on where it left off.")
+            self.stop_btn.configure(text="Continue", command=self.resume_current)
+            return
+        if code == 3 and any(k in self.log_text[-4000:] for k in ("BitLocker encrypted", "LUKS encrypted")):
+            self.clear_session()
             self.mb.showinfo("Meetchi", "This drive is encrypted, so its files can't be read directly.\n\n"
-                             "BitLocker: unlock it in Windows (enter the password or recovery key), then press "
-                             "'Use a drive letter' and enter its letter.\n\nLUKS (Linux): unlock it with "
-                             "cryptsetup, then choose /dev/mapper/NAME as an image file.")
-        elif code == 3:
-            self.phase.configure(text="No readable file system found.")
-            if self.source_kind != "ios" and self.mb.askyesno("Meetchi", "No readable file system was found on this drive.\n\n"
-                                "Run a deep scan? It finds photos, videos and documents by their content, "
-                                "but without their original names."):
+                             "BitLocker: unlock it in Windows (enter the password or recovery key), then choose "
+                             "'Drive letter' on the first page and enter its letter.\n\nLUKS (Linux): unlock it "
+                             "with cryptsetup, then choose /dev/mapper/NAME.", parent=self.root)
+            self.show("source")
+            return
+        if code == 3:
+            if self.source_kind == "ios":
+                self.clear_session()
+                self.mb.showwarning("Meetchi", "No readable iPhone or iPad backup was found there.",
+                                    parent=self.root)
+                self.show("source")
+                return
+            if self.mb.askyesno("Meetchi", "No readable file system was found on this drive.\n\nRun a deep "
+                                "scan? It finds photos, videos and documents by their content and names them "
+                                "from the details inside them where it can.", parent=self.root):
                 self.queue = [("Deep scan", ["carve", self.work, os.path.join(dest, "Carved")],
                                is_device(self.work))]
                 self.next_step()
-        elif code in (4, 126, 127):
+            else:
+                self.show("options")
+            return
+        if code in (4, 126, 127):
             self.phase.configure(text="Administrator permission is needed to read this drive.")
-            if IS_WIN:
-                self.say("Close this program, right click it and choose 'Run as administrator'.")
-        elif code:
-            self.phase.configure(text="Something went wrong (code %s). See the messages below." % code)
-        elif "--list-only" in args:
-            self.bar.configure(value=100)
-            self.phase.configure(text="Scan finished. Choose the files to recover.")
-            Results(self, read_reports(dest))
+            self.stop_btn.configure(text="Try again", command=self.resume_current)
+            return
+        if code:
+            self.phase.configure(text="Something went wrong (code %s). Open 'Show details' to see why." % code)
+            self.stop_btn.configure(text="Try again", command=self.resume_current)
+            return
+        self.bar.configure(value=100)
+        if "--list-only" in args:
+            self.rows = read_reports(dest)
+            notify(self.root, "Meetchi", "Scan finished: %d files found" % len(self.rows))
+            self.save_session(stage="results")
+            self.show("results")
         else:
-            self.bar.configure(value=100)
-            self.phase.configure(text="Finished. Your files are in %s" % dest)
-            self.open_btn.configure(state="normal")
-            self.say("Finished. Check the report CSV files in the results folder for each file's condition.")
+            self.clear_session()
+            notify(self.root, "Meetchi", "Recovery finished")
+            self.show("finish")
+
+    def resume_current(self):
+        title, args, admin = self.current
+        if args[0] == "recover" and "--list-only" not in args and "--resume" not in args:
+            args = args + ["--resume"]
+        self.queue.insert(0, (title, args, admin))
+        self.stop_btn.configure(text="Stop", command=self.stop)
+        self.next_step()
 
     def stop(self):
         if self.job:
-            self.queue = []
             self.job.stop()
-            self.phase.configure(text="Stopping...")
+            self.phase.configure(text="Stopping\u2026")
 
-    def open_results(self):
-        open_in_file_manager(self.dest.get().strip())
+    # ---------------------------------------------------------------- remembering an unfinished job
+    def session_file(self):
+        return os.path.join(config_dir(), "session.json")
 
+    def save_session(self, stage="run"):
+        import json
+        data = {"source": self.source, "kind": self.source_kind, "desc": self.source_desc,
+                "size": self.source_size, "dest": self.dest.get().strip(), "work": self.work,
+                "queue": ([list(self.current)] if stage == "run" and getattr(self, "current", None) and
+                          self.job is not None else []) + [list(q) for q in self.queue],
+                "stage": stage, "time": time.strftime("%d %b %Y %H:%M")}
+        if stage == "run" and not self.job:
+            data["queue"] = [list(q) for q in self.queue]
+        try:
+            with open(self.session_file(), "w") as f:
+                json.dump(data, f)
+        except OSError:
+            pass
 
-class Results:
-    """Window listing everything the scan found, to pick what to recover."""
-    MAX_SHOWN = 20000
+    def clear_session(self):
+        try:
+            os.remove(self.session_file())
+        except OSError:
+            pass
 
-    def __init__(self, app, rows):
-        tk, ttk = app.tk, app.ttk
-        self.app, self.rows = app, rows
-        w = self.win = tk.Toplevel(app.root)
-        w.title("Files found: %d" % len(rows))
-        w.geometry("980x620")
-        top = ttk.Frame(w, padding=8)
+    def offer_resume(self):
+        import json
+        try:
+            with open(self.session_file()) as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return
+        if not data.get("dest"):
+            return
+        what = "choose files from the scan" if data.get("stage") == "results" else "carry on"
+        if not self.mb.askyesno("Meetchi", "You have an unfinished recovery from %s:\n\n%s\nsaving to %s\n\n"
+                                "Do you want to %s?" % (data.get("time", "earlier"), data.get("desc", ""),
+                                                        data["dest"], what), parent=self.root):
+            self.clear_session()
+            return
+        self.source, self.source_kind = data["source"], data.get("kind", "disk")
+        self.source_desc, self.source_size = data.get("desc", ""), data.get("size", 0)
+        self.dest.set(data["dest"])
+        self.work = data.get("work") or self.source
+        if data.get("stage") == "results":
+            self.rows = read_reports(data["dest"])
+            self.show("results")
+            return
+        q = []
+        for title, args, admin in data.get("queue", []):
+            if args[0] in ("recover", "ios-backup") and "--list-only" not in args and "--resume" not in args:
+                args = args + ["--resume"]
+            q.append((title, args, admin))
+        if not q:
+            self.clear_session()
+            return
+        self.queue = q
+        self.show("run")
+        self.next_step()
+
+    # ---------------------------------------------------------------- step 4: choose files
+    def build_results(self):
+        ttk, tk = self.ttk, self.tk
+        b = self.body
+        rows = [r for r in getattr(self, "rows", []) if r[5]]
+        self.items = []
+        for key, path, size, mod, cond, ok in rows:
+            parts = path.split("/")
+            self.items.append({"key": key, "path": path, "name": parts[-1], "folder": "/".join(parts[:-1]),
+                               "size": size, "mod": mod, "cond": cond, "cat": category_of(parts[-1]),
+                               "deleted": path.startswith("Deleted/")})
+        self.checked = set()
+        self.sort_col, self.sort_rev = "folder", False
+        self.folder_filter = ""
+        total = sum(i["size"] for i in self.items)
+        top = ttk.Frame(b)
         top.pack(fill="x")
-        ttk.Label(top, text="Search:").pack(side="left")
+        ttk.Label(top, text="Found %d files (%s). Tick the ones you want back." % (len(self.items), human(total)),
+                  style="H.TLabel").pack(side="left")
+        cats = ttk.Frame(b)
+        cats.pack(fill="x", pady=(self.px(6), 0))
+        self.cat = tk.StringVar(value="all")
+        counts = {}
+        for i in self.items:
+            counts[i["cat"]] = counts.get(i["cat"], 0) + 1
+        for key, label in CATS:
+            n = len(self.items) if key == "all" else counts.get(key, 0)
+            if key != "all" and not n:
+                continue
+            ttk.Radiobutton(cats, text="%s (%d)" % (label, n), value=key, variable=self.cat,
+                            command=self.fill).pack(side="left", padx=(0, self.px(10)))
+        flt = ttk.Frame(b)
+        flt.pack(fill="x", pady=self.px(4))
+        ttk.Label(flt, text="Search:").pack(side="left")
         self.q = tk.StringVar()
-        ent = ttk.Entry(top, textvariable=self.q, width=30)
-        ent.pack(side="left", padx=4)
-        self.show = tk.StringVar(value="all")
-        for val, text in (("all", "All"), ("existing", "Existing"), ("deleted", "Deleted"), ("good", "Good only")):
-            ttk.Radiobutton(top, text=text, value=val, variable=self.show, command=self.fill).pack(side="left", padx=3)
+        ttk.Entry(flt, textvariable=self.q, width=28).pack(side="left", padx=self.px(4))
         self.q.trace_add("write", lambda *a: self.fill())
-        frame = ttk.Frame(w, padding=(8, 0))
-        frame.pack(fill="both", expand=True)
-        self.tree = ttk.Treeview(frame, columns=("size", "modified", "cond"), selectmode="extended")
-        self.tree.heading("#0", text="File")
-        self.tree.heading("size", text="Size")
-        self.tree.heading("modified", text="Modified")
-        self.tree.heading("cond", text="Condition")
-        self.tree.column("#0", width=520)
-        self.tree.column("size", width=90, anchor="e", stretch=False)
-        self.tree.column("modified", width=130, stretch=False)
-        self.tree.column("cond", width=210)
-        self.tree.tag_configure("bad", foreground="#a33")
-        sb = ttk.Scrollbar(frame, command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
-        self.tree.bind("<<TreeviewSelect>>", lambda e: self.count())
-        bot = ttk.Frame(w, padding=8)
-        bot.pack(fill="x")
-        ttk.Button(bot, text="Select all shown", command=self.select_all).pack(side="left")
-        ttk.Button(bot, text="Clear selection",
-                   command=lambda: self.tree.selection_remove(*self.tree.selection())).pack(side="left", padx=6)
+        self.state_f = tk.StringVar(value="all")
+        if any(i["deleted"] for i in self.items):
+            for v, t in (("all", "All"), ("existing", "Still there"), ("deleted", "Deleted")):
+                ttk.Radiobutton(flt, text=t, value=v, variable=self.state_f, command=self.fill).pack(
+                    side="left", padx=self.px(4))
+        self.good_only = tk.BooleanVar(value=False)
+        ttk.Checkbutton(flt, text="Hide files that may be damaged", variable=self.good_only,
+                        command=self.fill).pack(side="left", padx=self.px(10))
+
+        pane = ttk.PanedWindow(b, orient="horizontal")
+        pane.pack(fill="both", expand=True, pady=(self.px(4), 0))
+        # folder tree
+        lf = ttk.Frame(pane)
+        self.ftree = ttk.Treeview(lf, show="tree", selectmode="browse")
+        fsb = ttk.Scrollbar(lf, command=self.ftree.yview)
+        self.ftree.configure(yscrollcommand=fsb.set)
+        self.ftree.pack(side="left", fill="both", expand=True)
+        fsb.pack(side="right", fill="y")
+        self.ftree.bind("<<TreeviewSelect>>", self.on_folder)
+        pane.add(lf, weight=1)
+        # file list
+        mf = ttk.Frame(pane)
+        cols = ("chk", "name", "size", "mod", "cond", "folder")
+        self.flist = ttk.Treeview(mf, columns=cols, show="headings", selectmode="extended")
+        for c, t, w, st in (("chk", "\u2713", 30, False), ("name", "Name", 200, True), ("size", "Size", 75, False),
+                            ("mod", "Modified", 132, False), ("cond", "Condition", 110, False),
+                            ("folder", "Folder", 160, True)):
+            self.flist.heading(c, text=t, anchor="w", command=lambda c=c: self.sort_by(c))
+            self.flist.column(c, width=self.px(w), stretch=st, anchor="e" if c == "size" else "w")
+        self.flist.tag_configure("bad", foreground=RED)
+        msb = ttk.Scrollbar(mf, command=self.flist.yview)
+        self.flist.configure(yscrollcommand=msb.set)
+        self.flist.pack(side="left", fill="both", expand=True)
+        msb.pack(side="right", fill="y")
+        self.flist.bind("<Button-1>", self.on_list_click)
+        self.flist.bind("<space>", self.on_space)
+        self.flist.bind("<<TreeviewSelect>>", self.on_file)
+        pane.add(mf, weight=4)
+        # preview
+        pf = ttk.Frame(pane, padding=(self.px(8), 0))
+        ttk.Label(pf, text="Preview", style="H.TLabel").pack(anchor="w")
+        self.pv_name = ttk.Label(pf, text="Click a file to see its details.", wraplength=self.px(210))
+        self.pv_name.pack(anchor="w", pady=(self.px(4), 0))
+        self.pv_img = ttk.Label(pf)
+        self.pv_img.pack(anchor="w", pady=self.px(6))
+        self.pv_text = tk.Text(pf, height=8, width=28, wrap="word", font=("TkFixedFont", 8), state="disabled")
+        pb = ttk.Frame(pf)
+        pb.pack(side="bottom", fill="x")
+        self.pv_btn = ttk.Button(pb, text="Preview", command=self.preview, state="disabled")
+        self.pv_btn.pack(side="left")
+        self.open_btn = ttk.Button(pb, text="Open", command=self.open_preview, state="disabled")
+        self.open_btn.pack(side="left", padx=self.px(4))
+        pane.add(pf, weight=1)
+
+        bot = ttk.Frame(b)
+        bot.pack(fill="x", pady=(self.px(6), 0))
+        ttk.Button(bot, text="Tick all shown", command=self.check_all).pack(side="left")
+        ttk.Button(bot, text="Untick all", command=self.uncheck_all).pack(side="left", padx=self.px(4))
         self.sel_label = ttk.Label(bot, text="")
-        self.sel_label.pack(side="left", padx=10)
-        ttk.Button(bot, text="Recover selected", style="Big.TButton", command=self.recover).pack(side="right")
+        self.sel_label.pack(side="left", padx=self.px(10))
+        if self.source_kind != "ios":
+            ttk.Button(bot, text="Deep scan for more\u2026", command=self.deep_from_results).pack(side="right")
+        self.build_folders()
+        self.fill()
+        self.nav_buttons(back=lambda: self.show("options"), next_text="Recover ticked files  \u203a",
+                         next_cmd=self.recover_checked)
+
+    def build_folders(self):
+        self.ftree.delete(*self.ftree.get_children())
+        counts = {}
+        self.folder_iid = {}
+        for i in self.items:
+            parts = i["folder"].split("/") if i["folder"] else []
+            for n in range(0, len(parts) + 1):
+                k = "/".join(parts[:n])
+                counts[k] = counts.get(k, 0) + 1
+        self.ftree.insert("", "end", iid="all", text="All folders (%d)" % len(self.items), open=True)
+        self.folder_of = {"all": ""}
+        for n, k in enumerate(sorted(x for x in counts if x)[:20000]):
+            parent = self.folder_iid.get(k.rsplit("/", 1)[0], "all") if "/" in k else "all"
+            iid = "f%d" % n
+            self.folder_iid[k] = iid
+            self.folder_of[iid] = k
+            self.ftree.insert(parent, "end", iid=iid, text="%s (%d)" % (k.rsplit("/", 1)[-1], counts[k]),
+                              open=k.count("/") < 1)
+
+    def on_folder(self, _e=None):
+        sel = self.ftree.selection()
+        self.folder_filter = self.folder_of.get(sel[0], "") if sel else ""
         self.fill()
 
-    def fill(self):
-        self.tree.delete(*self.tree.get_children())
+    def shown_items(self):
         q = self.q.get().lower().strip()
-        mode = self.show.get()
-        self.items = {}
-        shown = 0
-        for i, (key, path, size, mod, cond, ok) in enumerate(self.rows):
-            if not ok:
+        cat, state, good = self.cat.get(), self.state_f.get(), self.good_only.get()
+        ff = self.folder_filter
+        for i in self.items:
+            if cat != "all" and i["cat"] != cat:
                 continue
-            if q and q not in path.lower():
+            if state == "existing" and i["deleted"] or state == "deleted" and not i["deleted"]:
                 continue
-            deleted = path.startswith("Deleted/")
-            if (mode == "existing" and deleted) or (mode == "deleted" and not deleted) or \
-                    (mode == "good" and cond != "good"):
+            if good and i["cond"] != "good":
                 continue
-            iid = self.tree.insert("", "end", text=path, values=(human(size), mod, cond),
-                                   tags=() if cond == "good" else ("bad",))
-            self.items[iid] = i
-            shown += 1
-            if shown >= self.MAX_SHOWN:
-                break
-        self.win.title("Files found: %d   (showing %d%s)" % (
-            len(self.rows), shown, ", narrow with the search box" if shown >= self.MAX_SHOWN else ""))
+            if ff and not (i["folder"] == ff or i["folder"].startswith(ff + "/")):
+                continue
+            if q and q not in i["path"].lower():
+                continue
+            yield i
+
+    def fill(self):
+        self.flist.delete(*self.flist.get_children())
+        items = list(self.shown_items())
+        keyf = {"chk": lambda i: i["key"] in self.checked, "name": lambda i: i["name"].lower(),
+                "size": lambda i: i["size"], "mod": lambda i: i["mod"], "cond": lambda i: i["cond"],
+                "folder": lambda i: (i["folder"].lower(), i["name"].lower())}[self.sort_col]
+        items.sort(key=keyf, reverse=self.sort_rev)
+        self.shown = items[:20000]
+        self.row_item = {}
+        for n, i in enumerate(self.shown):
+            iid = str(n)
+            self.flist.insert("", "end", iid=iid, values=(
+                "\u2611" if i["key"] in self.checked else "\u2610", i["name"], human(i["size"]), i["mod"],
+                i["cond"], i["folder"]), tags=() if i["cond"] == "good" else ("bad",))
+            self.row_item[iid] = i
+        more = len(items) - len(self.shown)
+        self.count(" (showing first 20,000; use search or folders to narrow)" if more > 0 else "")
+
+    def sort_by(self, col):
+        self.sort_rev = (not self.sort_rev) if self.sort_col == col else False
+        self.sort_col = col
+        self.fill()
+
+    def count(self, extra=""):
+        size = sum(i["size"] for i in self.items if i["key"] in self.checked)
+        self.sel_label.configure(text="%d ticked (%s)%s" % (len(self.checked), human(size), extra))
+
+    def toggle(self, iids):
+        for iid in iids:
+            i = self.row_item.get(iid)
+            if not i:
+                continue
+            if i["key"] in self.checked:
+                self.checked.discard(i["key"])
+            else:
+                self.checked.add(i["key"])
+            self.flist.set(iid, "chk", "\u2611" if i["key"] in self.checked else "\u2610")
         self.count()
 
-    def select_all(self):
-        self.tree.selection_set(self.tree.get_children())
+    def on_list_click(self, e):
+        if self.flist.identify_region(e.x, e.y) == "cell" and self.flist.identify_column(e.x) == "#1":
+            iid = self.flist.identify_row(e.y)
+            if iid:
+                self.toggle([iid])
+                return "break"
+
+    def on_space(self, _e):
+        self.toggle(self.flist.selection())
+        return "break"
+
+    def check_all(self):
+        for i in self.shown:
+            self.checked.add(i["key"])
+        for iid in self.flist.get_children():
+            self.flist.set(iid, "chk", "\u2611")
         self.count()
 
-    def count(self):
-        sel = self.tree.selection()
-        size = sum(self.rows[self.items[i]][2] for i in sel)
-        self.sel_label.configure(text="%d files selected (%s)" % (len(sel), human(size)))
+    def uncheck_all(self):
+        self.checked.clear()
+        for iid in self.flist.get_children():
+            self.flist.set(iid, "chk", "\u2610")
+        self.count()
 
-    def recover(self):
-        sel = self.tree.selection()
+    def on_file(self, _e=None):
+        sel = self.flist.selection()
         if not sel:
-            self.app.mb.showinfo("Meetchi", "Select the files to recover first.", parent=self.win)
             return
-        keys = [self.rows[self.items[i]][0] for i in sel]
-        self.win.destroy()
-        self.app.run_selected(keys)
+        i = self.row_item.get(sel[0])
+        if not i:
+            return
+        self.pv_item = i
+        self.pv_file = None
+        self.pv_name.configure(text="%s\n%s\n%s\n%s" % (i["name"], human(i["size"]), i["mod"] or "", i["cond"]))
+        self.pv_img.configure(image="")
+        self.pv_text.pack_forget()
+        self.pv_btn.configure(state="normal" if not self.job else "disabled")
+        self.open_btn.configure(state="disabled")
+
+    def preview(self):
+        i = getattr(self, "pv_item", None)
+        if not i or self.job:
+            return
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="meetchi_preview_")
+        sel = os.path.join(tmp, "select.txt")
+        with open(sel, "w", encoding="utf-8") as f:
+            f.write(i["key"] + "\n")
+        out = os.path.join(tmp, "out")
+        cmd = "ios-backup" if self.source_kind == "ios" else "recover"
+        self.pv_btn.configure(state="disabled", text="Loading\u2026")
+        self.pv_job = Job([cmd, self.work, out, "--select", sel], is_device(self.work),
+                          lambda code: self.root.after(0, self.preview_done, code, out, i))
+
+    def preview_done(self, code, out, item):
+        self.pv_btn.configure(state="normal", text="Preview")
+        found = None
+        for r, _, fs in os.walk(out):
+            for n in fs:
+                if not n.endswith(".csv"):
+                    found = os.path.join(r, n)
+        if code or not found:
+            self.pv_name.configure(text=item["name"] + "\n\nCouldn't load a preview of this file.")
+            return
+        self.pv_file = found
+        self.open_btn.configure(state="normal")
+        ext = os.path.splitext(found)[1].lower()
+        shown = False
+        try:
+            from PIL import Image, ImageTk
+            im = Image.open(found)
+            im.thumbnail((self.px(220), self.px(220)))
+            self.pv_photo = ImageTk.PhotoImage(im)
+            self.pv_img.configure(image=self.pv_photo)
+            shown = True
+        except Exception:
+            if ext in (".png", ".gif"):
+                try:
+                    ph = self.tk.PhotoImage(file=found)
+                    f = max(1, ph.width() // self.px(220) + 1)
+                    self.pv_photo = ph.subsample(f, f)
+                    self.pv_img.configure(image=self.pv_photo)
+                    shown = True
+                except Exception:
+                    pass
+        if not shown and ext in (".txt", ".csv", ".md", ".json", ".xml", ".html", ".htm", ".log", ".ini", ".py"):
+            with open(found, "rb") as f:
+                txt = f.read(3000).decode("utf-8", "replace")
+            self.pv_text.configure(state="normal")
+            self.pv_text.delete("1.0", "end")
+            self.pv_text.insert("end", txt)
+            self.pv_text.configure(state="disabled")
+            self.pv_text.pack(anchor="w", fill="both", expand=True)
+            shown = True
+        if not shown:
+            self.pv_name.configure(text=self.pv_name.cget("text") + "\n\nNo preview for this type here. Click "
+                                   "Open to view it in its usual app.")
+
+    def open_preview(self):
+        if getattr(self, "pv_file", None):
+            open_in_file_manager(self.pv_file)
+
+    def recover_checked(self):
+        if not self.checked:
+            self.mb.showinfo("Meetchi", "Tick the files you want back first (click the box at the start of "
+                             "each row, or use 'Tick all shown').", parent=self.root)
+            return
+        dest = self.dest.get().strip()
+        sel_file = os.path.join(dest, ".meetchi_selection.txt")
+        with open(sel_file, "w", encoding="utf-8") as f:
+            f.write("\n".join(sorted(self.checked)) + "\n")
+        cmd = "ios-backup" if self.source_kind == "ios" else "recover"
+        self.queue = [("Recovering %d files" % len(self.checked),
+                       [cmd, self.work, dest, "--select", sel_file, "--resume"], is_device(self.work))]
+        self.save_session()
+        self.show("run")
+        self.next_step()
+
+    def deep_from_results(self):
+        if not self.mb.askyesno("Meetchi", "A deep scan reads the whole drive looking for photos, videos, music "
+                                "and documents by their content, including ones whose names are gone. It can take "
+                                "hours on a large drive. Start it?", parent=self.root):
+            return
+        dest = self.dest.get().strip()
+        self.queue = [("Deep scan", ["carve", self.work, os.path.join(dest, "Carved"), "--unallocated-only"],
+                       is_device(self.work))]
+        self.save_session()
+        self.show("run")
+        self.next_step()
+
+    # ---------------------------------------------------------------- step 5: done
+    def build_finish(self):
+        ttk = self.ttk
+        b = self.body
+        dest = self.dest.get().strip()
+        s = summarise(dest)
+        ttk.Label(b, text="Recovered %d files (%s)" % (s["files"], human(s["bytes"])), style="Big.TLabel").pack(
+            anchor="w")
+        ttk.Label(b, text="Saved in " + dest, style="Muted.TLabel").pack(anchor="w", pady=(2, self.px(10)))
+        grid = ttk.Frame(b)
+        grid.pack(anchor="w")
+        names = dict(CATS)
+        for r, (cat, (n, size)) in enumerate(sorted(s["cats"].items(), key=lambda kv: -kv[1][0])):
+            ttk.Label(grid, text=names.get(cat, cat.title())).grid(row=r, column=0, sticky="w", padx=(0, self.px(20)))
+            ttk.Label(grid, text="%d file%s" % (n, "" if n == 1 else "s")).grid(row=r, column=1, sticky="e", padx=(0, self.px(20)))
+            ttk.Label(grid, text=human(size), style="Muted.TLabel").grid(row=r, column=2, sticky="e")
+        if s["carved"]:
+            ttk.Label(b, text="%d of these came from the deep scan and are in the Carved folder, named from the "
+                      "details inside them where possible." % s["carved"], style="Muted.TLabel").pack(
+                anchor="w", pady=(self.px(8), 0))
+        if s["damaged"]:
+            row = ttk.Frame(b)
+            row.pack(anchor="w", pady=(self.px(12), 0))
+            ttk.Label(row, text="%d files may be damaged (part of them was unreadable or overwritten)."
+                      % len(s["damaged"]), style="Warn.TLabel").pack(side="left")
+            ttk.Button(row, text="Show them", command=lambda: self.show_damaged(s["damaged"])).pack(
+                side="left", padx=self.px(8))
+        else:
+            ttk.Label(b, text="All recovered files look complete.", foreground=GREEN).pack(
+                anchor="w", pady=(self.px(12), 0))
+        btns = ttk.Frame(b)
+        btns.pack(anchor="w", pady=(self.px(20), 0))
+        ttk.Button(btns, text="Open the folder", style="Big.TButton",
+                   command=lambda: open_in_file_manager(dest)).pack(side="left")
+        ttk.Button(btns, text="Recover from another drive", command=self.restart).pack(side="left",
+                                                                                      padx=self.px(8))
+
+    def show_damaged(self, damaged):
+        w = self.tk.Toplevel(self.root)
+        w.title("Files that may be damaged")
+        t = self.tk.Text(w, width=100, height=25, wrap="none")
+        t.pack(fill="both", expand=True)
+        for path, cond in damaged:
+            t.insert("end", "%s    (%s)\n" % (path, cond))
+        t.configure(state="disabled")
+
+    def restart(self):
+        self.source, self.source_kind, self.source_desc, self.source_size = None, "disk", "", 0
+        self.rows, self.log_text = [], ""
+        self.show("source")
 
 
 def cmd_disks(a):

@@ -104,13 +104,23 @@ The apps are not code-signed yet:
 python meetchi.py
 ```
 
-On Linux you may need `sudo apt install python3-tk` first. If the window can't open, for example over SSH, run `python meetchi.py wizard` for a text-only guided mode.
+On Linux you may need `sudo apt install python3-tk` first. For JPEG photo previews in the window, run `pip install pillow`. The apps already include it. If the window can't open, for example over SSH, run `python meetchi.py wizard` for a text-only guided mode.
 
-![Main window](docs/main-window.png)
+Meetchi takes you through recovery one step at a time: choose the drive, choose what you're looking for, scan, pick the files you want, done.
 
-Choose **Show me what can be recovered first** to get a list of everything found. You can search it, filter it by existing, deleted or good files, and pick exactly what to save:
+![Choosing a drive](docs/main-window.png)
+
+The drive list shows each drive's name, the volumes on it, its size, type and health, and marks your system drive. Meetchi won't let you save recovered files onto the drive you're recovering.
+
+After the scan you choose exactly what to save. You can browse folders, switch between Photos, Videos, Documents and Music, search, and hide damaged files. You can also preview a photo or open any file before recovering it:
 
 ![Choosing files](docs/results-window.png)
+
+The last screen sums up what was recovered and lists any files that may be damaged:
+
+![Done](docs/finish-window.png)
+
+Meetchi keeps the computer awake during long jobs and lets you know when it has finished. If a job is stopped or the computer restarts, it offers to carry on next time.
 
 ### How the window works
 
@@ -173,7 +183,7 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * FAT12/16/32 and exFAT, including deleted files and folders
 * ext3 and ext4 variants
 * A simulated WD My Cloud Home disk
-* The window, run under a virtual display: a preview scan, choosing files, recovering only those files, falling back to the deep scan, and stopping
+* The window, run under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
 * Imaging with injected bad sectors and a resumed run
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`
 * Carving, and naming carved files from their dates, cameras, titles and tags
