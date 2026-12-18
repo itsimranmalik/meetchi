@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.8
+
+* **Mac drives (APFS):** existing files come back with their names, folders and dates. This covers macOS 10.13 and later, external Mac drives and Time Machine disks from macOS 11 on.
+  * **Deleted files** are found in the older copies of the drive's index that APFS keeps, and in snapshots, which go into a `Snapshots` folder.
+  * **Damaged drives:** if the drive's index is damaged, Meetchi rebuilds names and folders from whatever pieces of it are left. The new option "read every block" (`recover --thorough`) also searches the whole drive this way for more deleted files.
+  * **FileVault** encrypted volumes are recognised and explained. Meetchi can't open them.
+* **Mac drives (HFS+):** existing files, plus deleted files found in the volume's journal, with a warning when a deleted file's space has been reused. This covers Macs before 2017, older Time Machine disks (including their shared folders) and old external drives. Hard links and files in many pieces are handled. If the main volume header is damaged, Meetchi uses the backup copy.
+* **Apple file compression** (zlib and LZVN) is decompressed on both. LZFSE compressed files are listed but not yet decoded. Apple mostly uses that for system files.
+* **Tests:** real APFS and HFS+ test disks are made on GitHub's Mac machines with 3,000 files, a file split into 52 pieces, hard links, compressed files, deleted files and an encrypted volume. Every surviving file is checked byte for byte, including after the APFS index was wiped.
+
 ## 1.7
 
 * **Live progress:** the scan screen shows what has been found so far, for example "3,204 photos · 812 documents · 512 videos". Time remaining is now based on recent speed, so it reacts to slow patches and bad areas instead of averaging over the whole job.
