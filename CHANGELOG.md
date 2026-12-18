@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.7
+
+* **Live progress:** the scan screen shows what has been found so far, for example "3,204 photos · 812 documents · 512 videos". Time remaining is now based on recent speed, so it reacts to slow patches and bad areas instead of averaging over the whole job.
+* **New look, with dark mode:**
+  * a Meetchi-themed design in the brand teal, the same on Windows, macOS and Linux
+  * an Appearance menu: Automatic (follows the system setting), Light or Dark
+  * on Windows the title bar turns dark too
+* **Tamil (தமிழ்):** the window is fully translated, with a Language menu.
+  * Checked on Windows and macOS with screenshots taken on GitHub's machines.
+  * On Linux, the Tk toolkit draws some Tamil vowel signs in the wrong order. Meetchi warns about this when Tamil is chosen there.
+* **More languages:** `meetchi lang-template es.json` writes every phrase to translate. Save the finished file as `<code>.json` in Meetchi's `languages` settings folder and it appears in the menu.
+* **Drive health check:** "Check drive health" reads the drive's built-in diagnostics (SMART, through smartctl, or Windows' own reliability counters) and explains them in plain words: pending or uncorrectable sectors, reallocated sectors, cable errors, SSD wear, temperature and hours in use. If the drive is failing, Meetchi switches to "copy the drive first" automatically. From a terminal: `meetchi health DEVICE`.
+* **Fixes:** hidden partitions with no drive letter no longer show stray ":" entries in the Windows drive list, and text on macOS is a comfortable size.
+
 ## 1.6
 
 A new window that takes you through recovery one step at a time.

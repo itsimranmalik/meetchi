@@ -122,6 +122,19 @@ The last screen sums up what was recovered and lists any files that may be damag
 
 Meetchi keeps the computer awake during long jobs and lets you know when it has finished. If a job is stopped or the computer restarts, it offers to carry on next time.
 
+### Languages, appearance and drive health
+
+* **Languages:** English and Tamil (தமிழ்) are built in. Choose from the Language menu at the top right. To add another language, run `python meetchi.py lang-template es.json`, fill in the translations, and save the file as `es.json` in the `languages` folder inside Meetchi's settings folder:
+  * Windows: `%APPDATA%\Meetchi\languages`
+  * macOS: `~/Library/Application Support/Meetchi/languages`
+  * Linux: `~/.config/Meetchi/languages`
+
+  Tamil displays correctly on Windows and macOS. On Linux, the Tk toolkit puts some vowel signs in the wrong order.
+* **Appearance:** Automatic (follows your system), Light or Dark.
+* **Check drive health:** select a drive and press this button before recovering. Meetchi reads the drive's own diagnostics and tells you in plain words whether it looks healthy, shows warning signs, or is failing. A failing drive is copied first.
+
+  On Windows this works without anything extra. For drives in USB enclosures, and on macOS and Linux, installing [smartmontools](https://www.smartmontools.org/) gives the fullest results.
+
 ### How the window works
 
 The window runs as your normal user. It only asks for administrator rights when it reads a whole drive:
@@ -148,6 +161,8 @@ python meetchi.py image   SOURCE drive.img  clone a failing drive (Ctrl+C and re
 python meetchi.py carve   SOURCE OUTDIR     deep scan by file content
 python meetchi.py wizard                    text-only guided mode
 python meetchi.py gui                       open the window
+python meetchi.py health  DEVICE            drive health in plain words
+python meetchi.py lang-template FILE.json   phrases to translate for a new language
 ```
 
 `SOURCE` can be a drive or an image file made with `image`:
@@ -183,7 +198,7 @@ The `tests/` folder builds damaged disk images and checks the recovered files by
 * FAT12/16/32 and exFAT, including deleted files and folders
 * ext3 and ext4 variants
 * A simulated WD My Cloud Home disk
-* The window, run under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
+* The window in English and Tamil, light and dark, plus screenshots taken on GitHub's Windows and macOS machines (`tests/ci_screens.py`, Window screenshots workflow). Under a virtual display: every step, filtering, sorting, previewing, ticking and recovering chosen files, the deep scan fallback, an iPhone backup, the save-folder guard and resuming an unfinished job
 * Imaging with injected bad sectors and a resumed run
 * An iPhone backup with coded file names, an encrypted backup, and a SanDisk ibi drive using `userStorage`
 * Carving, and naming carved files from their dates, cameras, titles and tags
