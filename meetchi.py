@@ -6366,6 +6366,20 @@ def _repair_video_data(d, vid, aud, moov, mvhd, movie_ts, ftyp, out, log):
     return len(vs), len(a_samples)
 
 
+def cmd_version(a):
+    def has(mod):
+        try:
+            __import__(mod)
+            return "yes"
+        except Exception:
+            return "no"
+    print("Meetchi %s (Python %s, %s)" % (VERSION, sys.version.split()[0], sys.platform))
+    print("  fast encryption (cryptography): %s" % ("yes" if have_fast_aes() else "no"))
+    print("  Zstandard (Btrfs compression):  %s" % ("yes" if _zstd_module() else "no"))
+    print("  previews (Pillow):              %s" % has("PIL.ImageTk"))
+    print("  window (tkinter):               %s" % has("tkinter"))
+
+
 def cmd_repair_video(a):
     try:
         repair_video(a.broken, a.reference, a.out)
@@ -10086,6 +10100,8 @@ def main():
     p.add_argument("reference", help="a video that plays, made by the same camera or phone with the same settings")
     p.add_argument("out")
     p.set_defaults(fn=cmd_repair_video)
+    p = sp.add_parser("version", help="show the version and which optional parts are available")
+    p.set_defaults(fn=cmd_version)
 
     p = sp.add_parser("gui", help="open the graphical interface")
     p.set_defaults(fn=lambda a: run_gui())

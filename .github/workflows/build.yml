@@ -29,19 +29,21 @@ jobs:
         if: runner.os == 'Windows'
         run: |
           pyinstaller --onefile --windowed --uac-admin --name Meetchi --icon assets/meetchi.ico --hidden-import PIL.ImageTk --hidden-import zstandard --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import cryptography.hazmat.backends.openssl meetchi.py
+          Start-Process -Wait -FilePath dist\Meetchi.exe -ArgumentList "--log","$env:RUNNER_TEMP\v.txt","version"
+          Get-Content "$env:RUNNER_TEMP\v.txt"
           Compress-Archive -Path dist/Meetchi.exe -DestinationPath dist/Meetchi-Windows.zip
       - name: Build for macOS
         if: runner.os == 'macOS'
         run: |
           pyinstaller --windowed --name Meetchi --icon assets/meetchi.icns --osx-bundle-identifier com.itsimranmalik.meetchi --hidden-import PIL.ImageTk --hidden-import zstandard --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import cryptography.hazmat.backends.openssl meetchi.py
-          dist/Meetchi.app/Contents/MacOS/Meetchi --help
+          dist/Meetchi.app/Contents/MacOS/Meetchi version
           cd dist && ditto -c -k --keepParent Meetchi.app Meetchi-macOS.zip
       - name: Build for Linux
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update && sudo apt-get install -y python3-tk
           pyinstaller --onefile --name meetchi --hidden-import PIL.ImageTk --hidden-import zstandard --hidden-import cryptography.hazmat.primitives.ciphers --hidden-import cryptography.hazmat.backends.openssl meetchi.py
-          ./dist/meetchi --help
+          ./dist/meetchi version
           cd dist && tar czf Meetchi-Linux.tar.gz meetchi
 
       - uses: actions/upload-artifact@v4
