@@ -9350,10 +9350,23 @@ def tr(text):
     Right-to-left results are wrapped in a right-to-left embedding, so a line that mixes Urdu or Arabic with
     English words (SSD, iPhone) reads in the right order on every system."""
     out = _tr(text)
-    if LANG["code"] in RTL_LANGS and isinstance(out, str) and _RTL_CHARS.search(out) and \
-            not out.startswith("\u202b"):
+    if LANG["code"] in RTL_LANGS and (IS_WIN or sys.platform == "darwin") and isinstance(out, str) and \
+            _RTL_CHARS.search(out) and not out.startswith("\u202b"):
         return "\u202b" + out + "\u202c"
     return out
+
+
+_TEMPLATE_ORDER = {}
+
+
+def _templates(table):
+    """Templates with numbers or names, most specific first (so 'All folders (%d)' wins over '%s (%d)')."""
+    key = id(table), len(table)
+    if key not in _TEMPLATE_ORDER:
+        items = [(k, v) for k, v in table.items() if "%" in k]
+        items.sort(key=lambda kv: -len(re.sub(r"%(?:\.\d+)?[dsf%]", "", kv[0])))
+        _TEMPLATE_ORDER[key] = items
+    return _TEMPLATE_ORDER[key]
 
 
 def _tr(text):
@@ -9364,11 +9377,15 @@ def _tr(text):
     lead, core, trail = m.groups()
     if core in table and table[core]:
         return lead + table[core] + trail
-    for key, val in table.items():
-        if "%" in key and val:
+    for key, val in _templates(table):
+        if val:
             mm = _template_regex(key).match(core)
             if mm:
-                return lead + val.format(*[tr(g) for g in mm.groups()]) + trail
+                parts = [tr(g) for g in mm.groups()]
+                if LANG["code"] in RTL_LANGS and (IS_WIN or sys.platform == "darwin"):
+                    # keep "29.0 MB" or a path in its own left-to-right order
+                    parts = [p if _RTL_CHARS.search(p) else "\u202a" + p + "\u202c" for p in parts]
+                return lead + val.format(*parts) + trail
     if "\n" in core:
         return lead + "\n".join(tr(line) for line in core.split("\n")) + trail
     return text
@@ -10505,7 +10522,7 @@ class App:
         self.ftree.pack(side="left", fill="both", expand=True)
         fsb.pack(side="right", fill="y")
         self.ftree.bind("<<TreeviewSelect>>", self.on_folder)
-        pane.add(lf, weight=1)
+        panes = [(lf, 1)]
         # file list
         mf = ttk.Frame(pane)
         cols = ("chk", "name", "size", "mod", "cond", "folder")
@@ -10523,7 +10540,7 @@ class App:
         self.flist.bind("<Button-1>", self.on_list_click)
         self.flist.bind("<space>", self.on_space)
         self.flist.bind("<<TreeviewSelect>>", self.on_file)
-        pane.add(mf, weight=4)
+        panes.append((mf, 4))
         # preview
         pf = ttk.Frame(pane, padding=(self.px(8), 0))
         ttk.Label(pf, text="Preview", style="H.TLabel").pack(anchor="w")
@@ -10538,7 +10555,9 @@ class App:
         self.pv_btn.pack(side="left")
         self.open_btn = ttk.Button(pb, text="Open", command=self.open_preview, state="disabled")
         self.open_btn.pack(side="left", padx=self.px(4))
-        pane.add(pf, weight=1)
+        panes.append((pf, 1))
+        for w_, wt in (reversed(panes) if LANG["code"] in RTL_LANGS else panes):
+            pane.add(w_, weight=wt)
 
         bot = ttk.Frame(b)
         bot.pack(fill="x", pady=(self.px(6), 0))
@@ -10565,7 +10584,7 @@ class App:
             for n in range(0, len(parts) + 1):
                 k = "/".join(parts[:n])
                 counts[k] = counts.get(k, 0) + 1
-        self.ftree.insert("", "end", iid="all", text="All folders (%d)" % len(self.items), open=True)
+        self.ftree.insert("", "end", iid="all", text=tr("All folders (%d)" % len(self.items)), open=True)
         self.folder_of = {"all": ""}
         for n, k in enumerate(sorted(x for x in counts if x)[:20000]):
             parent = self.folder_iid.get(k.rsplit("/", 1)[0], "all") if "/" in k else "all"
