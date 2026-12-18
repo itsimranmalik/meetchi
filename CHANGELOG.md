@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.14
+
+* **Hindi (हिन्दी), Urdu (اردو) and Arabic (العربية)**, alongside English and Tamil. Pick one from the Language menu. Every phrase in the window is translated.
+* **Right to left:** in Urdu and Arabic the window is a mirror image. The logo and headings are on the right, the steps run right to left, "Next" is at the bottom left, and the folder list sits on the right of the file list.
+  * Lines that mix in English words, sizes or paths (iPhone, SSD, 29.0 MB) still read in the right order.
+* **Fonts:** Meetchi picks a font with each language's letters: Nirmala UI or Kohinoor Devanagari for Hindi, Segoe UI or Geeza Pro for Urdu and Arabic.
+  * Checked with screenshots on GitHub's Windows and macOS machines.
+  * On Linux, the Tk toolkit draws these scripts poorly, as it does Tamil, and Meetchi says so when one is chosen.
+* **More precise translation matching:** a specific phrase such as "All folders (30)" now wins over a general pattern such as "Photos (30)".
+* The translations were made without native speakers. Corrections are welcome: `meetchi lang-template` writes every phrase to translate.
+
 ## 1.13
 
 * **Photos as thumbnails:** on the "Choose files" step, "Photos as thumbnails…" shows the photos in the list as pictures, 30 at a time. Click one to tick or untick it. It follows the current filters and search.

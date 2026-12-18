@@ -131,12 +131,12 @@ Meetchi keeps the computer awake during long jobs and lets you know when it has 
 
 ### Languages, appearance and drive health
 
-* **Languages:** English and Tamil (தமிழ்) are built in. Choose from the Language menu at the top right. To add another language, run `python meetchi.py lang-template es.json`, fill in the translations, and save the file as `es.json` in the `languages` folder inside Meetchi's settings folder:
+* **Languages:** English, Tamil (தமிழ்), Hindi (हिन्दी), Urdu (اردو) and Arabic (العربية) are built in. In Urdu and Arabic the window is laid out right to left. Choose from the Language menu at the top right. To add another language, run `python meetchi.py lang-template es.json`, fill in the translations, and save the file as `es.json` in the `languages` folder inside Meetchi's settings folder:
   * Windows: `%APPDATA%\Meetchi\languages`
   * macOS: `~/Library/Application Support/Meetchi/languages`
   * Linux: `~/.config/Meetchi/languages`
 
-  Tamil displays correctly on Windows and macOS. On Linux, the Tk toolkit puts some vowel signs in the wrong order.
+  Tamil, Hindi, Urdu and Arabic display correctly on Windows and macOS. On Linux, the Tk toolkit draws these scripts poorly (letters out of order or not joined). The Hindi, Urdu and Arabic translations haven't been checked by native speakers yet; corrections are welcome.
 * **Appearance:** Automatic (follows your system), Light or Dark.
 * **Check drive health:** select a drive and press this button before recovering. Meetchi reads the drive's own diagnostics and tells you in plain words whether it looks healthy, shows warning signs, or is failing. A failing drive is copied first.
 
