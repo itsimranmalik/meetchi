@@ -5798,7 +5798,13 @@ class CachedSource:
                     except OSError:
                         self.rmap.set(p, p + k, "-")
                         self.failed += k
-                    self.fetch_time += time.time() - t0
+                    dt = time.time() - t0
+                    self.fetch_time += dt
+                    if dt > 10:
+                        sys.stdout.write("\n  [slow spot: %s at %.2f GB took %d s%s]\n" % (
+                            human(k), p / 1e9, dt, ", unreadable" if self.rmap.blocks[self.rmap._find(p)][2] == "-"
+                            else ""))
+                        sys.stdout.flush()
                     p += k
                 self.checkpoint()
             pos = seg_e
@@ -6172,6 +6178,7 @@ def cmd_rescue(a):
         print("Opening the data volume%s..." % ("" if a.offset is not None else " (looking through the partitions)"))
         sys.stdout.flush()
         P, fs = rescue_find_volume(cs, a.offset)
+        cs.checkpoint(True)
         print("Data volume at offset %d: %s, %d file tables" % (P, human(fs.vol_size), len(fs.itab)))
         if a.step == "records":
             print("\nStep 1: reading the old file tables (only as far as each one holds records)")
