@@ -6169,6 +6169,8 @@ def cmd_rescue(a):
         print("Everything read is kept in the image, so no part of the drive is read twice.")
         print("Press Ctrl+C at any time; run the same command again to carry on.\n")
     try:
+        print("Opening the data volume%s..." % ("" if a.offset is not None else " (looking through the partitions)"))
+        sys.stdout.flush()
         P, fs = rescue_find_volume(cs, a.offset)
         print("Data volume at offset %d: %s, %d file tables" % (P, human(fs.vol_size), len(fs.itab)))
         if a.step == "records":
