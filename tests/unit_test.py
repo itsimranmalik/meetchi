@@ -69,12 +69,23 @@ class TestSourceAndRescueMap(unittest.TestCase):
             rm.set(2560, 4096, "+")
             rm.save(mp)
             with meetchi.Source(img) as src:
+                self.assertTrue(src.verify_readonly())
                 src.load_map(mp)
                 self.assertEqual(src.read(0, 10), b"0123456789")
                 self.assertFalse(src.damaged(0, 2048))
                 self.assertTrue(src.damaged(2000, 100))
                 self.assertFalse(src.damaged(2560, 512))
             self.assertIsNone(src.fd)
+            with self.assertRaises(ValueError):
+                src.verify_readonly()
+
+    def test_parse_vss_output(self):
+        sample = '[{"ID":"{1234}","VolumeName":"\\\\\\\\?\\\\Volume{abc}\\\\","DeviceObject":"\\\\\\\\?\\\\GLOBALROOT\\\\Device\\\\HarddiskVolumeShadowCopy1","InstallDate":"2026-12-20T10:00:00"}]'
+        res = meetchi.parse_vss_output(sample)
+        self.assertEqual(len(res), 1)
+        self.assertEqual(res[0]["id"], "{1234}")
+        self.assertIn("HarddiskVolumeShadowCopy1", res[0]["device_object"])
+        self.assertEqual(meetchi.parse_vss_output(""), [])
 
 
 class TestSaver(unittest.TestCase):

@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.5"
+VERSION = "2.6"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -286,8 +286,26 @@ class Source:
                 pass
         self.bad = []          # sorted [start, end) unreadable ranges, from the map file
         self.read_errors = 0
+        self.readonly = True
         import threading
         self._io_lock = threading.Lock()
+        self.verify_readonly()
+
+    def verify_readonly(self):
+        """Verify the underlying file descriptor is open in read-only mode."""
+        if self.fd is None:
+            raise ValueError("Source is closed")
+        if not self.readonly:
+            raise RuntimeError("Source must be read-only")
+        if not IS_WIN:
+            try:
+                import fcntl
+                flags = fcntl.fcntl(self.fd, fcntl.F_GETFL)
+                if (flags & os.O_ACCMODE) != os.O_RDONLY:
+                    raise RuntimeError("Source descriptor is not read-only")
+            except (ImportError, OSError):
+                pass
+        return True
 
     def raw_read(self, off, n):
         if hasattr(os, "pread"):
@@ -13270,6 +13288,62 @@ class App:
         self.show("source")
 
 
+def parse_vss_output(text):
+    """Parse JSON or tab-separated Win32_ShadowCopy output into a list of shadow copy dicts."""
+    import json
+    text = (text or "").strip()
+    if not text:
+        return []
+    try:
+        data = json.loads(text)
+        if isinstance(data, dict):
+            data = [data]
+        out = []
+        for item in data:
+            if isinstance(item, dict) and item.get("DeviceObject"):
+                out.append({
+                    "id": item.get("ID", ""),
+                    "volume": item.get("VolumeName", ""),
+                    "device_object": item.get("DeviceObject", ""),
+                    "created": item.get("InstallDate", ""),
+                })
+        return out
+    except ValueError:
+        return []
+
+
+def list_vss_shadows(drive_letter=None):
+    """List Windows Volume Shadow Copies (best-effort; returns [] on non-Windows or if none)."""
+    if not IS_WIN:
+        return []
+    ps_cmd = (
+        "Get-CimInstance Win32_ShadowCopy | "
+        "Select-Object ID,VolumeName,DeviceObject,@{N='InstallDate';E={$_.InstallDate.ToString('s')}} | "
+        "ConvertTo-Json -Compress"
+    )
+    out = _ps(ps_cmd, timeout=20)
+    shadows = parse_vss_output(out)
+    if drive_letter:
+        dl = drive_letter.rstrip(":\\/").upper() + ":"
+        vol_guid = _ps(f"(Get-Volume -DriveLetter {dl[0]} -ErrorAction SilentlyContinue).Path", timeout=10).strip()
+        if vol_guid:
+            shadows = [s for s in shadows if s.get("volume", "").lower() == vol_guid.lower()]
+    return shadows
+
+
+def cmd_vss(a):
+    if not IS_WIN:
+        print("Volume Shadow Copies (VSS) are only available on Windows.")
+        return
+    shadows = list_vss_shadows(getattr(a, "drive", None))
+    if not shadows:
+        print("No Volume Shadow Copies found.")
+        return
+    print("Available Volume Shadow Copies (%d):" % len(shadows))
+    for s in shadows:
+        print("  %s  created=%s  device=%s" % (s["id"], s["created"], s["device_object"]))
+
+
 def cmd_disks(a):
     if IS_WIN:
         cmd = ["powershell", "-NoProfile", "-Command",
@@ -13340,6 +13414,10 @@ def main():
 
     p = sp.add_parser("disks", help="list physical disks")
     p.set_defaults(fn=cmd_disks)
+
+    p = sp.add_parser("vss", help="list Windows Volume Shadow Copies (previous volume snapshots)")
+    p.add_argument("drive", nargs="?", help="optional drive letter, e.g. C:")
+    p.set_defaults(fn=cmd_vss)
 
     p = sp.add_parser("image", help="clone a failing drive to an image file (resumable)")
     p.add_argument("source", help="drive, e.g. \\\\.\\PhysicalDrive2 or /dev/sdb")
