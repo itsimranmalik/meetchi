@@ -43,6 +43,20 @@ class TestHelpers(unittest.TestCase):
         runs = meetchi.parse_runs(bytes([0x21, 0x02, 0x00, 0x01, 0x00]))
         self.assertEqual(runs, [(256, 2)])
 
+    def test_modular_package_exports(self):
+        import meetchi_pkg
+        from meetchi_pkg.io_source import Source, RescueMap
+        from meetchi_pkg.reports import write_json_manifest, sha256_file
+        from meetchi_pkg.vss import parse_vss_output
+        from meetchi_pkg.carvers import cmd_carve
+        self.assertEqual(meetchi_pkg.VERSION, meetchi.VERSION)
+        self.assertIs(Source, meetchi.Source)
+        self.assertIs(RescueMap, meetchi.RescueMap)
+        self.assertIs(write_json_manifest, meetchi.write_json_manifest)
+        self.assertIs(sha256_file, meetchi.sha256_file)
+        self.assertIs(parse_vss_output, meetchi.parse_vss_output)
+        self.assertIs(cmd_carve, meetchi.cmd_carve)
+
 
 class TestSourceAndRescueMap(unittest.TestCase):
     def test_rescue_map_roundtrip(self):
