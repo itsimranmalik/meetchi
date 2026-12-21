@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.3"
+VERSION = "2.4"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -8678,15 +8678,45 @@ def cmd_carve(a):
     blk = 32 * MiB
     os.makedirs(long_path(a.outdir), exist_ok=True)
     RUN["outputs"].append(a.outdir)
-    report = open(long_path(os.path.join(a.outdir, "carve_report.csv")), "w", newline="", encoding="utf-8")
-    w = csv.writer(report)
-    w.writerow(["File", "Type", "Offset", "Size", "Condition", "Named from"])
+    state_path = os.path.join(a.outdir, ".carve-state.json")
+    report_path = os.path.join(a.outdir, "carve_report.csv")
+    resuming = bool(getattr(a, "resume", False) and os.path.exists(long_path(state_path)))
     used = set()
     named = 0
     counts = {}
     next_free = start
-    prog = Progress("Carving      ", end - start)
     pos = start
+    if resuming:
+        import json
+        try:
+            with open(long_path(state_path), encoding="utf-8") as sf:
+                st_data = json.load(sf)
+            pos = max(start, int(st_data.get("pos", start)))
+            next_free = max(start, int(st_data.get("next_free", pos)))
+            counts = dict(st_data.get("counts", {}))
+            named = int(st_data.get("named", 0))
+            print("Resuming carve from offset %d (%d files already carved)" % (pos, sum(counts.values())))
+        except (OSError, ValueError, TypeError):
+            resuming = False
+
+    def _save_carve_state(cur_pos):
+        import json
+        tmp = state_path + ".tmp"
+        try:
+            with open(long_path(tmp), "w", encoding="utf-8") as sf:
+                json.dump({"pos": cur_pos, "next_free": next_free, "counts": counts, "named": named}, sf)
+            os.replace(long_path(tmp), long_path(state_path))
+        except OSError:
+            pass
+
+    report_exists = resuming and os.path.exists(long_path(report_path)) and os.path.getsize(long_path(report_path)) > 0
+    report = open(long_path(report_path), "a" if report_exists else "w", newline="", encoding="utf-8")
+    w = csv.writer(report)
+    if not report_exists:
+        w.writerow(["File", "Type", "Offset", "Size", "Condition", "Named from"])
+    prog = Progress("Carving      ", max(1, end - start))
+    last_ckpt = time.time()
+    completed = False
     try:
         from concurrent.futures import ThreadPoolExecutor
         workers = getattr(a, "workers", 0) or min(8, (os.cpu_count() or 2))
@@ -8755,13 +8785,23 @@ def cmd_carve(a):
                 if (kind != "riff" or ext != "avi") and not note:     # a video without an index has no
                     next_free = st + -(-size // align) * align            # reliable length: keep looking inside
             pos += blk
+            if time.time() - last_ckpt >= 30:
+                _save_carve_state(pos)
+                last_ckpt = time.time()
             prog.show(min(pos, end) - start, "%d files" % sum(counts.values()))
+        completed = True
     except KeyboardInterrupt:
         RUN["stopped"] = True
-        print("\nStopped at offset %d. Resume with --start %d" % (pos, pos))
+        _save_carve_state(pos)
+        print("\nStopped at offset %d. Resume with --resume (or --start %d)" % (pos, pos))
     finally:
         report.close()
         src.close()
+        if completed and os.path.exists(long_path(state_path)):
+            try:
+                os.remove(long_path(state_path))
+            except OSError:
+                pass
     prog.done()
     print("Carved: " + (", ".join("%s %d" % kv for kv in sorted(counts.items())) or "nothing"))
     total = sum(counts.values())
@@ -13289,6 +13329,7 @@ def main():
                    help="name files by type and position only, without reading dates, titles or tags")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int, default=0)
+    p.add_argument("--resume", action="store_true", help="resume an interrupted carve from .carve-state.json")
     p.add_argument("--workers", type=int, default=0, help="parallel worker threads for signature scanning (0 = auto)")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_carve)

@@ -135,6 +135,36 @@ class TestCarvingAndImaging(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(out, "jpg", "jpg_000000000200.jpg")))
             self.assertTrue(os.path.exists(os.path.join(out, "png", "png_000000000800.png")))
 
+    def test_carve_resume_checkpoint(self):
+        import json
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "raw.bin")
+            out = os.path.join(td, "carved")
+            os.makedirs(out)
+            png = (
+                b"\x89PNG\r\n\x1a\n"
+                + struct.pack(">I", 13) + b"IHDR" + b"\x00" * 13 + b"\x00\x00\x00\x00"
+                + struct.pack(">I", 32) + b"IDAT" + b"\x00" * 32 + b"\x00\x00\x00\x00"
+                + struct.pack(">I", 0) + b"IEND" + b"\x00\x00\x00\x00"
+            )
+            buf = bytearray(8192)
+            buf[2048:2048 + len(png)] = png
+            with open(img, "wb") as f:
+                f.write(buf)
+            # Simulate an interrupted carve checkpoint at offset 1024
+            state_path = os.path.join(out, ".carve-state.json")
+            with open(state_path, "w", encoding="utf-8") as sf:
+                json.dump({"pos": 1024, "next_free": 1024, "counts": {"jpg": 1}, "named": 0}, sf)
+            with open(os.path.join(out, "carve_report.csv"), "w", encoding="utf-8") as rf:
+                rf.write("File,Type,Offset,Size,Condition,Named from\n")
+            meetchi.cmd_carve(types.SimpleNamespace(
+                image=img, outdir=out, map=None, types="png",
+                unallocated_only=False, align=512, plain_names=True,
+                start=0, end=0, workers=1, resume=True, allow_same_disk=True
+            ))
+            self.assertTrue(os.path.exists(os.path.join(out, "png", "png_000000000800.png")))
+            self.assertFalse(os.path.exists(state_path))
+
     def test_carve_align_zero_rejected(self):
         with tempfile.TemporaryDirectory() as td:
             img = os.path.join(td, "raw.bin")
