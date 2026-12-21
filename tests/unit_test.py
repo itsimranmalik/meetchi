@@ -128,7 +128,7 @@ class TestCarvingAndImaging(unittest.TestCase):
             args = types.SimpleNamespace(
                 image=img, outdir=out, map=None, types="jpg,png",
                 unallocated_only=False, align=512, plain_names=True,
-                start=0, end=0, allow_same_disk=True
+                start=0, end=0, workers=2, allow_same_disk=True
             )
             meetchi.cmd_carve(args)
             self.assertTrue(os.path.exists(os.path.join(out, "carve_report.csv")))

@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.2"
+VERSION = "2.3"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -286,12 +286,15 @@ class Source:
                 pass
         self.bad = []          # sorted [start, end) unreadable ranges, from the map file
         self.read_errors = 0
+        import threading
+        self._io_lock = threading.Lock()
 
     def raw_read(self, off, n):
         if hasattr(os, "pread"):
             return os.pread(self.fd, n, off)
-        os.lseek(self.fd, off, os.SEEK_SET)
-        return os.read(self.fd, n)
+        with self._io_lock:
+            os.lseek(self.fd, off, os.SEEK_SET)
+            return os.read(self.fd, n)
 
     def _read_exact(self, off, n):
         out = bytearray()
@@ -8621,6 +8624,20 @@ def smart_path(ext, meta, st):
     return [cat, ext], "%s_%012X.%s" % (ext, st, ext), ""
 
 
+def _scan_buf_hits(buf, pos, blk, align, next_free, carvers):
+    hits = []
+    for sig, soff, kind, fn, mx in carvers:
+        i = buf.find(sig, soff)
+        while i != -1:
+            st = pos + i - soff
+            if st >= pos + blk:
+                break
+            if st % align == 0 and st >= next_free:
+                hits.append((st, kind, fn, mx))
+            i = buf.find(sig, i + 1)
+    return hits
+
+
 def cmd_carve(a):
     if a.align < 1:
         sys.exit("--align must be at least 1.")
@@ -8671,18 +8688,17 @@ def cmd_carve(a):
     prog = Progress("Carving      ", end - start)
     pos = start
     try:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = getattr(a, "workers", 0) or min(8, (os.cpu_count() or 2))
         while pos < end:
             buf = src.read(pos, blk + 64)
-            hits = []
-            for sig, soff, kind, fn, mx in carvers:
-                i = buf.find(sig, soff)
-                while i != -1:
-                    st = pos + i - soff
-                    if st >= pos + blk:
-                        break
-                    if st % align == 0 and st >= next_free:
-                        hits.append((st, kind, fn, mx))
-                    i = buf.find(sig, i + 1)
+            if workers > 1 and len(carvers) >= 4:
+                chunk_sz = max(1, (len(carvers) + workers - 1) // workers)
+                slices = [carvers[i:i + chunk_sz] for i in range(0, len(carvers), chunk_sz)]
+                with ThreadPoolExecutor(max_workers=len(slices)) as ex:
+                    hits = [h for sub in ex.map(lambda cs: _scan_buf_hits(buf, pos, blk, align, next_free, cs), slices) for h in sub]
+            else:
+                hits = _scan_buf_hits(buf, pos, blk, align, next_free, carvers)
             hits.sort(key=lambda h: h[0])
             for st, kind, fn, mx in hits:
                 if st < next_free or st >= end:
@@ -10190,8 +10206,10 @@ def recovered_files(dest):
     return out
 
 
-def find_duplicates(dest, progress=None):
+def find_duplicates(dest, progress=None, workers=None):
     """Groups of identical files: [(the one to keep, [copies])]. Same size first, then 64 KiB prefix, then SHA-1."""
+    from concurrent.futures import ThreadPoolExecutor
+    max_w = workers or min(8, (os.cpu_count() or 2) * 2)
     by_size = {}
     for p in recovered_files(dest):
         try:
@@ -10200,30 +10218,56 @@ def find_duplicates(dest, progress=None):
             continue
         if sz:
             by_size.setdefault(sz, []).append(p)
-    # Fast pre-filter: only full-hash files that share the same (size, 64 KiB prefix hash)
-    by_prefix = {}
-    candidates = [(sz, p) for sz, lst in by_size.items() if len(lst) > 1 for p in lst]
-    for sz, p in candidates:
+    # Fast pre-filter: parallel 64 KiB prefix hash for files sharing a size
+    def _prefix_hash(item):
+        sz, p = item
         try:
             with open(long_path(p), "rb") as f:
-                head = f.read(65536)
+                return sz, p, hashlib.sha1(f.read(65536)).digest()
         except OSError:
-            continue
-        ph = hashlib.sha1(head).digest()
-        by_prefix.setdefault((sz, ph), []).append(p)
-    groups = {}
-    todo = [(sz, p) for (sz, _ph), lst in by_prefix.items() if len(lst) > 1 for p in lst]
-    for n, (sz, p) in enumerate(todo):
+            return None
+
+    by_prefix = {}
+    candidates = [(sz, p) for sz, lst in by_size.items() if len(lst) > 1 for p in lst]
+    if max_w > 1 and len(candidates) > 1:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            pref_res = ex.map(_prefix_hash, candidates)
+    else:
+        pref_res = map(_prefix_hash, candidates)
+    for item in pref_res:
+        if item is not None:
+            sz, p, ph = item
+            by_prefix.setdefault((sz, ph), []).append(p)
+
+    def _full_hash(item):
+        sz, p = item
         h = hashlib.sha1()
         try:
             with open(long_path(p), "rb") as f:
                 for chunk in iter(lambda: f.read(1 << 20), b""):
                     h.update(chunk)
+            return sz, p, h.hexdigest()
         except OSError:
-            continue
-        groups.setdefault((sz, h.hexdigest()), []).append(p)
-        if progress:
-            progress(n + 1, len(todo))
+            return None
+
+    groups = {}
+    todo = [(sz, p) for (sz, _ph), lst in by_prefix.items() if len(lst) > 1 for p in lst]
+    if max_w > 1 and len(todo) > 1:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            for n, res in enumerate(ex.map(_full_hash, todo)):
+                if res is not None:
+                    sz, p, digest = res
+                    groups.setdefault((sz, digest), []).append(p)
+                if progress:
+                    progress(n + 1, len(todo))
+    else:
+        for n, item in enumerate(todo):
+            res = _full_hash(item)
+            if res is not None:
+                sz, p, digest = res
+                groups.setdefault((sz, digest), []).append(p)
+            if progress:
+                progress(n + 1, len(todo))
 
     def rank(p):
         r = os.path.relpath(p, dest).replace(os.sep, "/")
@@ -10341,7 +10385,7 @@ def cmd_report(a):
 
 
 def cmd_duplicates(a):
-    dups = find_duplicates(a.outdir)
+    dups = find_duplicates(a.outdir, workers=getattr(a, "workers", None))
     n = sum(len(c) for _k, c in dups)
     size = sum(os.path.getsize(c) for _k, cs in dups for c in cs)
     print("%d files are exact copies of other recovered files (%s)." % (n, human(size)))
@@ -13245,6 +13289,7 @@ def main():
                    help="name files by type and position only, without reading dates, titles or tags")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int, default=0)
+    p.add_argument("--workers", type=int, default=0, help="parallel worker threads for signature scanning (0 = auto)")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_carve)
 
@@ -13264,6 +13309,7 @@ def main():
     p = sp.add_parser("duplicates", help="find recovered files that are exact copies of each other")
     p.add_argument("outdir")
     p.add_argument("--move", action="store_true", help="move the copies into a 'Copies of other files' folder")
+    p.add_argument("--workers", type=int, default=0, help="parallel worker threads for hashing (0 = auto)")
     p.set_defaults(fn=cmd_duplicates)
     p = sp.add_parser("version", help="show the version and which optional parts are available")
     p.set_defaults(fn=cmd_version)
