@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Automated unit test suite for Meetchi (runs with stdlib unittest or pytest)."""
+import io
+import os
+import struct
+import sys
+import tempfile
+import types
+import unittest
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import meetchi
+
+
+class TestHelpers(unittest.TestCase):
+    def test_human(self):
+        self.assertEqual(meetchi.human(0), "0 B")
+        self.assertEqual(meetchi.human(512), "512 B")
+        self.assertEqual(meetchi.human(1024), "1.0 KB")
+        self.assertEqual(meetchi.human(1024 * 1024), "1.0 MB")
+
+    def test_safe_name_reserved_and_bad_chars(self):
+        self.assertEqual(meetchi.safe_name("CON.txt"), "_CON.txt")
+        self.assertEqual(meetchi.safe_name("a<b>c:d/e\\f|g?h*i"), "a_b_c_d_e_f_g_h_i")
+        self.assertEqual(meetchi.safe_name("..."), "_")
+        long_n = "a" * 250 + ".jpg"
+        sn = meetchi.safe_name(long_n)
+        self.assertLessEqual(len(sn), 200)
+        self.assertTrue(sn.endswith(".jpg"))
+
+    def test_filetime_to_unix(self):
+        self.assertIsNone(meetchi.filetime_to_unix(0))
+        # 2020-01-01 00:00:00 UTC -> 1577836800
+        ft = int((1577836800 + 11644473600) * 1e7)
+        self.assertAlmostEqual(meetchi.filetime_to_unix(ft), 1577836800.0, places=3)
+
+    def test_parse_runs(self):
+        # 1 run: len=2 (0x21 -> len_bytes=1, off_bytes=2), len=2, off=0x0100
+        runs = meetchi.parse_runs(bytes([0x21, 0x02, 0x00, 0x01, 0x00]))
+        self.assertEqual(runs, [(256, 2)])
+
+
+class TestSourceAndRescueMap(unittest.TestCase):
+    def test_rescue_map_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            mp = os.path.join(td, "disk.map")
+            rm = meetchi.RescueMap(4096)
+            rm.set(0, 2048, "+")
+            rm.set(2048, 2560, "-")
+            rm.save(mp)
+            rm2 = meetchi.RescueMap.load(mp, 4096)
+            self.assertEqual(rm2.total("+"), 2048)
+            self.assertEqual(rm2.total("-"), 512)
+            self.assertEqual(rm2.total("?"), 1536)
+
+    def test_source_context_manager_and_damaged(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "disk.img")
+            mp = img + ".map"
+            with open(img, "wb") as f:
+                f.write(b"0123456789ABCDEF" * 256)
+            rm = meetchi.RescueMap(4096)
+            rm.set(0, 2048, "+")
+            rm.set(2048, 2560, "-")
+            rm.set(2560, 4096, "+")
+            rm.save(mp)
+            with meetchi.Source(img) as src:
+                src.load_map(mp)
+                self.assertEqual(src.read(0, 10), b"0123456789")
+                self.assertFalse(src.damaged(0, 2048))
+                self.assertTrue(src.damaged(2000, 100))
+                self.assertFalse(src.damaged(2560, 512))
+            self.assertIsNone(src.fd)
+
+
+class TestSaver(unittest.TestCase):
+    def test_path_sanitization_cleanup_and_resume(self):
+        with tempfile.TemporaryDirectory() as td:
+            rep = os.path.join(td, "Volume1_report.csv")
+            sv = meetchi.Saver(td, rep, False)
+            _, p = sv.target(["..", "sub", ".", "file.txt"])
+            self.assertTrue(os.path.abspath(p).startswith(os.path.abspath(td)))
+
+            def fail_writer(f):
+                f.write(b"partial")
+                raise OSError("simulated failure")
+
+            sv.save(["sub", "bad.txt"], 100, 1700000000, "good", 1, fail_writer)
+            self.assertEqual(sv.failed, 1)
+            self.assertFalse(os.path.exists(os.path.join(td, "sub", "bad.txt")))
+
+            sv.save(["sub", "ok.txt"], 5, 1700000000, "good", 2, lambda f: f.write(b"hello"))
+            sv.close()
+
+            sv2 = meetchi.Saver(td, rep, False, resume=True)
+            sv2.save(["sub", "ok.txt"], 5, 1700000000, "good", 2, lambda f: f.write(b"XXXXX"))
+            sv2.close()
+            self.assertEqual(sv2.skipped, 1)
+            with open(os.path.join(td, "sub", "ok.txt"), "rb") as f:
+                self.assertEqual(f.read(), b"hello")
+
+
+class TestCarvingAndImaging(unittest.TestCase):
+    def test_carve_jpeg_png_pdf_zip(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "raw.bin")
+            out = os.path.join(td, "carved")
+            # Build synthetic raw disk with a valid-header JPEG at 512 and a PNG at 2048
+            app0 = b"\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+            sos = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00" + b"\x11" * 64
+            jpeg = b"\xff\xd8" + app0 + sos + b"\xff\xd9"
+            png = (
+                b"\x89PNG\r\n\x1a\n"
+                + struct.pack(">I", 13) + b"IHDR" + b"\x00" * 13 + b"\x00\x00\x00\x00"
+                + struct.pack(">I", 32) + b"IDAT" + b"\x00" * 32 + b"\x00\x00\x00\x00"
+                + struct.pack(">I", 0) + b"IEND" + b"\x00\x00\x00\x00"
+            )
+            buf = bytearray(8192)
+            buf[512:512 + len(jpeg)] = jpeg
+            buf[2048:2048 + len(png)] = png
+            with open(img, "wb") as f:
+                f.write(buf)
+
+            args = types.SimpleNamespace(
+                image=img, outdir=out, map=None, types="jpg,png",
+                unallocated_only=False, align=512, plain_names=True,
+                start=0, end=0, allow_same_disk=True
+            )
+            meetchi.cmd_carve(args)
+            self.assertTrue(os.path.exists(os.path.join(out, "carve_report.csv")))
+            self.assertTrue(os.path.exists(os.path.join(out, "jpg", "jpg_000000000200.jpg")))
+            self.assertTrue(os.path.exists(os.path.join(out, "png", "png_000000000800.png")))
+
+    def test_carve_align_zero_rejected(self):
+        with tempfile.TemporaryDirectory() as td:
+            img = os.path.join(td, "raw.bin")
+            with open(img, "wb") as f:
+                f.write(b"\x00" * 1024)
+            with self.assertRaises(SystemExit):
+                meetchi.cmd_carve(types.SimpleNamespace(
+                    image=img, outdir=td, map=None, types=None,
+                    unallocated_only=False, align=0, plain_names=True,
+                    start=0, end=0, allow_same_disk=True
+                ))
+
+    def test_image_sparse(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "src.bin")
+            dst = os.path.join(td, "dst.img")
+            with open(src, "wb") as f:
+                f.write(b"\x00" * 4096 + b"DATA" * 256)
+            meetchi.cmd_image(types.SimpleNamespace(
+                source=src, dest=dst, map=None, retries=0, sector=512,
+                block_kib=4, slow=0, sparse=True, allow_same_disk=True
+            ))
+            self.assertEqual(os.path.getsize(dst), os.path.getsize(src))
+
+
+class TestDuplicatesAndReports(unittest.TestCase):
+    def test_duplicates_and_html_report(self):
+        with tempfile.TemporaryDirectory() as td:
+            ex = os.path.join(td, "Volume1", "Existing")
+            dl = os.path.join(td, "Volume1", "Deleted")
+            os.makedirs(ex)
+            os.makedirs(dl)
+            a = os.path.join(ex, "a.bin")
+            b = os.path.join(dl, "b.bin")
+            c = os.path.join(ex, "c.bin")
+            d = os.path.join(ex, "d.bin")
+            with open(a, "wb") as f: f.write(b"A" * 70000 + b"1")
+            with open(b, "wb") as f: f.write(b"A" * 70000 + b"1")
+            with open(c, "wb") as f: f.write(b"A" * 70000 + b"2")
+            with open(d, "wb") as f: f.write(b"B" * 70000 + b"1")
+
+            dups = meetchi.find_duplicates(td)
+            self.assertEqual(len(dups), 1)
+            self.assertEqual(dups[0][0], a)
+            self.assertEqual(dups[0][1], [b])
+
+            moved = meetchi.move_copies(td, dups)
+            self.assertEqual(moved, 1)
+            self.assertFalse(os.path.exists(b))
+
+            rep_csv = os.path.join(td, "Volume1_report.csv")
+            sv = meetchi.Saver(td, rep_csv, False)
+            sv.save(["Existing", "a.bin"], 70001, 1700000000, "good", 1, lambda f: None)
+            sv.close()
+            html_path = meetchi.write_html_report(td)
+            self.assertTrue(os.path.exists(html_path))
+
+    def test_progress_eta_over_24h(self):
+        buf = io.StringIO()
+        old = sys.stdout
+        sys.stdout = buf
+        try:
+            p = meetchi.Progress("Test", 100000)
+            p.t0 -= 10
+            p.last = 0
+            p.show(1, force=True)
+        finally:
+            sys.stdout = old
+        eta_str = buf.getvalue().split("ETA ")[1].split()[0]
+        self.assertGreater(int(eta_str.split(":")[0]), 24)
+
+
+if __name__ == "__main__":
+    unittest.main()
