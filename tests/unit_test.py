@@ -217,10 +217,23 @@ class TestDuplicatesAndReports(unittest.TestCase):
 
             rep_csv = os.path.join(td, "Volume1_report.csv")
             sv = meetchi.Saver(td, rep_csv, False)
-            sv.save(["Existing", "a.bin"], 70001, 1700000000, "good", 1, lambda f: None)
+            sv.save(["Volume1", "Existing", "a.bin"], 70001, 1700000000, "good", 1, lambda f: f.write(b"A" * 70000 + b"1"))
             sv.close()
             html_path = meetchi.write_html_report(td)
             self.assertTrue(os.path.exists(html_path))
+
+            import hashlib, json
+            mp, sp = meetchi.write_json_manifest(td, include_sha256=True)
+            self.assertTrue(os.path.exists(mp))
+            self.assertTrue(os.path.exists(sp))
+            with open(mp, encoding="utf-8") as mf:
+                mdata = json.load(mf)
+            self.assertEqual(mdata["version"], meetchi.VERSION)
+            self.assertEqual(len(mdata["entries"]), 1)
+            expected_sha = hashlib.sha256(b"A" * 70000 + b"1").hexdigest()
+            self.assertEqual(mdata["entries"][0]["sha256"], expected_sha)
+            with open(sp, encoding="utf-8") as sf:
+                self.assertIn(expected_sha, sf.read())
 
     def test_progress_eta_over_24h(self):
         buf = io.StringIO()

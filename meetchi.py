@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.4"
+VERSION = "2.5"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -7091,6 +7091,11 @@ def _cmd_recover_body(a, top, alsos):
             grand["files"], human(grand["bytes"]), a.outdir, grand["failed"]))
         if any(not v.get("fs", "NTFS").startswith("ext") for v in vols):
             print("Deleted files whose report says 'possibly overwritten' may be partly or wholly corrupt.")
+        if getattr(a, "json", False) or getattr(a, "sha256", False):
+            mp, sp = write_json_manifest(a.outdir, include_sha256=getattr(a, "sha256", False))
+            print("Manifest: %s" % mp)
+            if sp:
+                print("SHA-256 : %s" % sp)
 
 
 # --------------------------------------------------------------------------
@@ -8810,6 +8815,11 @@ def cmd_carve(a):
               "the rest keep a numbered name." % (named, total))
     print("Fragmented files (common for large videos) may be incomplete. Report: %s"
           % os.path.join(a.outdir, "carve_report.csv"))
+    if getattr(a, "json", False) or getattr(a, "sha256", False):
+        mp, sp = write_json_manifest(a.outdir, include_sha256=getattr(a, "sha256", False))
+        print("Manifest: %s" % mp)
+        if sp:
+            print("SHA-256 : %s" % sp)
 
 
 # --------------------------------------------------------------------------
@@ -10419,9 +10429,108 @@ return (x>y?1:x<y?-1:0)*dir});rs.forEach(function(r){tb.appendChild(r)});}
     return out
 
 
+def sha256_file(path):
+    """Return hex SHA-256 digest of a file, or None if unreadable."""
+    h = hashlib.sha256()
+    try:
+        with open(long_path(path), "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def write_json_manifest(dest, include_sha256=False, workers=None):
+    """Write manifest.json (and optional SHA256SUMS.txt) from recovery/carve CSV reports."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    s = summarise(dest)
+    reports = []
+    try:
+        reports = sorted(os.path.join(dest, n) for n in os.listdir(dest) if n.endswith("_report.csv"))
+    except OSError:
+        pass
+    carve = os.path.join(dest, "Carved", "carve_report.csv")
+    if os.path.exists(carve):
+        reports.append(carve)
+    tops = [d for d in os.listdir(dest) if os.path.isdir(os.path.join(dest, d))] if os.path.isdir(dest) else []
+    existing_rels = set()
+    for root_dir, _dirs, files in os.walk(dest):
+        for fn in files:
+            existing_rels.add(os.path.relpath(os.path.join(root_dir, fn), dest).replace(os.sep, "/"))
+    entries = []
+    for rp in reports:
+        prefix = os.path.basename(rp)[:-len("_report.csv")]
+        with open(long_path(rp), encoding="utf-8-sig", newline="") as f:
+            for r in csv.DictReader(f):
+                saved = r.get("Saved as") if rp != carve else r.get("File")
+                if not saved or saved.startswith("FAILED") or saved.endswith("(from earlier run)"):
+                    continue
+                path = ((r.get("State") + "/") if r.get("State") else "") + (r.get("Path") or r.get("File") or "")
+                saved_norm = saved.replace(os.sep, "/")
+                cands = ["Carved/" + saved_norm] if rp == carve else \
+                    [saved_norm, prefix + "/" + saved_norm] + [t + "/" + saved_norm for t in tops]
+                cands += [COPIES_DIR + "/" + c for c in cands]
+                real = next((c for c in cands if c in existing_rels), None)
+                try:
+                    sz = int(r.get("Size", 0) or 0)
+                except ValueError:
+                    sz = 0
+                entries.append({
+                    "path": path,
+                    "saved_as": real or saved_norm,
+                    "size": sz,
+                    "modified": r.get("Modified", ""),
+                    "condition": r.get("Condition", "good"),
+                    "category": category_of(path),
+                    "_exists": real is not None,
+                })
+    sums_path = None
+    if include_sha256:
+        max_w = workers or min(8, (os.cpu_count() or 2) * 2)
+        to_hash = [(i, os.path.join(dest, e["saved_as"])) for i, e in enumerate(entries) if e["_exists"]]
+        if max_w > 1 and len(to_hash) > 1:
+            with ThreadPoolExecutor(max_workers=max_w) as ex:
+                digests = list(ex.map(lambda item: sha256_file(item[1]), to_hash))
+        else:
+            digests = [sha256_file(item[1]) for item in to_hash]
+        sum_lines = []
+        for (idx, _p), dig in zip(to_hash, digests):
+            if dig:
+                entries[idx]["sha256"] = dig
+                sum_lines.append("%s  %s\n" % (dig, entries[idx]["saved_as"]))
+        sums_path = os.path.join(dest, "SHA256SUMS.txt")
+        with open(long_path(sums_path), "w", encoding="utf-8") as sf:
+            sf.writelines(sum_lines)
+    for e in entries:
+        e.pop("_exists", None)
+    manifest = {
+        "version": VERSION,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "outdir": os.path.abspath(dest),
+        "summary": {
+            "files": s["files"],
+            "bytes": s["bytes"],
+            "damaged_count": len(s["damaged"]),
+            "categories": {k: {"files": v[0], "bytes": v[1]} for k, v in s["cats"].items()},
+        },
+        "entries": entries,
+    }
+    out = os.path.join(dest, "manifest.json")
+    with open(long_path(out), "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2)
+    return out, sums_path
+
+
 def cmd_report(a):
     p = write_html_report(a.outdir)
     print("Report: %s" % p)
+    if getattr(a, "json", False) or getattr(a, "sha256", False):
+        mp, sp = write_json_manifest(a.outdir, include_sha256=getattr(a, "sha256", False))
+        print("Manifest: %s" % mp)
+        if sp:
+            print("SHA-256 : %s" % sp)
 
 
 def cmd_duplicates(a):
@@ -13301,6 +13410,8 @@ def main():
     p.add_argument("--thorough", action="store_true",
                    help="APFS and Btrfs: also read every block for older folder records (finds more deleted "
                         "files and rebuilds badly damaged drives; slow)")
+    p.add_argument("--json", action="store_true", help="write manifest.json alongside the CSV report")
+    p.add_argument("--sha256", action="store_true", help="compute SHA-256 checksums and write SHA256SUMS.txt + manifest.json")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_recover)
 
@@ -13331,6 +13442,8 @@ def main():
     p.add_argument("--end", type=int, default=0)
     p.add_argument("--resume", action="store_true", help="resume an interrupted carve from .carve-state.json")
     p.add_argument("--workers", type=int, default=0, help="parallel worker threads for signature scanning (0 = auto)")
+    p.add_argument("--json", action="store_true", help="write manifest.json alongside carve_report.csv")
+    p.add_argument("--sha256", action="store_true", help="compute SHA-256 checksums and write SHA256SUMS.txt + manifest.json")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_carve)
 
@@ -13346,6 +13459,8 @@ def main():
     p.set_defaults(fn=cmd_repair_video)
     p = sp.add_parser("report", help="write an HTML page summarising a recovery folder")
     p.add_argument("outdir")
+    p.add_argument("--json", action="store_true", help="also write manifest.json")
+    p.add_argument("--sha256", action="store_true", help="compute SHA-256 checksums and write SHA256SUMS.txt + manifest.json")
     p.set_defaults(fn=cmd_report)
     p = sp.add_parser("duplicates", help="find recovered files that are exact copies of each other")
     p.add_argument("outdir")
