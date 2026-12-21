@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.0"
+VERSION = "2.1"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -177,9 +177,11 @@ class Progress:
             write_status(label=self.label.strip(), pct=pct, done=done, total=self.total, rate=speed,
                          eta=eta, extra=extra, found=RUN["found"])
             return
-        line = "\r%s %5.1f%%  %s/%s  %s/s  ETA %s  %s" % (
-            self.label, pct, human(done), human(self.total), human(rate),
-            time.strftime("%H:%M:%S", time.gmtime(min(eta, 359999))), extra)
+        eta_s = max(0, int(eta))
+        eh, erem = divmod(eta_s, 3600)
+        em, es = divmod(erem, 60)
+        line = "\r%s %5.1f%%  %s/%s  %s/s  ETA %02d:%02d:%02d  %s" % (
+            self.label, pct, human(done), human(self.total), human(rate), eh, em, es, extra)
         sys.stdout.write(line[:150].ljust(150))
         sys.stdout.flush()
 
@@ -339,6 +341,20 @@ class Source:
                 hi = mid
         return lo < len(bad) and bad[lo][0] < off + n
 
+    def close(self):
+        if getattr(self, "fd", None) is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            self.fd = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
     def load_map(self, map_path):
         if map_path and os.path.exists(map_path):
             m = RescueMap.load(map_path, self.size)
@@ -456,12 +472,32 @@ class RescueMap:
 # stage 1: imaging
 # --------------------------------------------------------------------------
 
+def _set_sparse_windows(fd):
+    """Mark an open file handle as sparse on Windows NTFS (best-effort)."""
+    if not IS_WIN:
+        return
+    try:
+        import ctypes
+        import msvcrt
+        handle = msvcrt.get_osfhandle(fd)
+        returned = ctypes.c_uint32(0)
+        ctypes.windll.kernel32.DeviceIoControl(
+            ctypes.c_void_p(handle), 0x000900C4, None, 0, None, 0, ctypes.byref(returned), None
+        )
+    except Exception:
+        pass
+
+
 def cmd_image(a):
+    if not getattr(a, "allow_same_disk", False):
+        _check_same_disk([a.source], os.path.dirname(os.path.abspath(a.dest)))
     src = Source(a.source, a.sector or None)
     size = src.size
     if size <= 0:
+        src.close()
         sys.exit("Could not determine the size of %s" % a.source)
     if os.path.abspath(a.source) == os.path.abspath(a.dest):
+        src.close()
         sys.exit("Source and destination are the same.")
     map_path = a.map or (a.dest + ".map")
     RUN["outputs"] += [a.dest, map_path]
@@ -469,6 +505,8 @@ def cmd_image(a):
     if os.path.exists(map_path):
         print("Resuming from %s (%s already rescued)" % (map_path, human(rmap.total("+"))))
     out = os.open(a.dest, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o644)
+    if getattr(a, "sparse", False):
+        _set_sparse_windows(out)
     sec = src.sector
     block = max(sec, (a.block_kib * 1024) // sec * sec)
     print("Source: %s  (%s)" % (a.source, human(size)))
@@ -476,10 +514,20 @@ def cmd_image(a):
 
     def write(off, data):
         if hasattr(os, "pwrite"):
-            os.pwrite(out, data, off)
+            written = 0
+            while written < len(data):
+                n = os.pwrite(out, data[written:], off + written)
+                if n <= 0:
+                    raise OSError("short write to image")
+                written += n
         else:
             os.lseek(out, off, os.SEEK_SET)
-            os.write(out, data)
+            written = 0
+            while written < len(data):
+                n = os.write(out, data[written:])
+                if n <= 0:
+                    raise OSError("short write to image")
+                written += n
 
     state = {"saved": time.time()}
 
@@ -603,6 +651,7 @@ def cmd_image(a):
         except OSError:
             pass
         os.close(out)
+        src.close()
     print("\nRescued %s of %s. Unreadable: %s." % (human(rmap.total("+")), human(size), human(rmap.total("-"))))
     if rmap.total("-"):
         print("Unreadable areas are zero filled in the image and recorded in the map; "
@@ -1630,8 +1679,14 @@ class Saver:
         self.files = self.bytes = self.failed = 0
 
     def target(self, comps):
-        d = os.path.join(self.outdir, *comps[:-1])
-        name = comps[-1]
+        clean_comps = []
+        for c in comps:
+            sc = safe_name(c) if c not in (".", "..", "") else "_"
+            clean_comps.append(sc)
+        if not clean_comps:
+            clean_comps = ["_"]
+        d = os.path.join(self.outdir, *clean_comps[:-1])
+        name = clean_comps[-1]
         out = os.path.join(d, name)
         k = 1
         while out.lower() in self.used:
@@ -1645,10 +1700,11 @@ class Saver:
         count_found(comps[-1])
         d, out = self.target(comps)
         saved = ""
+        mtime_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else ""
         if not self.list_only and self.resume and os.path.isfile(long_path(out)) \
                 and os.path.getsize(long_path(out)) == size:
             self.skipped += 1
-            self.w.writerow(["/".join(comps), size, "", cond, os.path.relpath(out, self.outdir) + " (from earlier run)",
+            self.w.writerow(["/".join(comps), size, mtime_str, cond, os.path.relpath(out, self.outdir) + " (from earlier run)",
                              src_id])
             return
         if not self.list_only:
@@ -1671,13 +1727,16 @@ class Saver:
                 self.files += 1
                 self.bytes += size
             except Exception as e:
+                try:
+                    if os.path.exists(long_path(out)):
+                        os.remove(long_path(out))
+                except OSError:
+                    pass
                 saved = "FAILED: %s" % e
                 self.failed += 1
         if callable(cond):
             cond = cond()
-        self.w.writerow(["/".join(comps), size,
-                         time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "",
-                         cond, saved, src_id])
+        self.w.writerow(["/".join(comps), size, mtime_str, cond, saved, src_id])
 
     def close(self):
         self.rf.close()
@@ -6169,6 +6228,10 @@ class _OldFS:
 def cmd_rescue(a):
     if a.drive and a.drive.lower() in ("-", "none"):
         a.drive = None
+    if a.drive and not getattr(a, "allow_same_disk", False):
+        _check_same_disk([a.drive], os.path.dirname(os.path.abspath(a.image)))
+        if a.out and not getattr(a, "list_only", False):
+            _check_same_disk([a.drive], a.out)
     cs = CachedSource(a.image, a.map, a.drive)
     if a.drive:
         print("Drive : %s\nImage : %s\nMap   : %s" % (a.drive, a.image, cs.map_path))
@@ -6799,9 +6862,21 @@ def parse_exts(text):
 
 
 def cmd_recover(a):
-    src = open_source(a.image, a.map)
-    top = src
+    if not a.list_only and not getattr(a, "allow_same_disk", False):
+        _check_same_disk([a.image] + (getattr(a, "also", None) or []), a.outdir)
+    top_src = open_source(a.image, a.map)
+    src = top_src
     alsos = [open_source(p) for p in (getattr(a, "also", None) or [])]
+    try:
+        _cmd_recover_body(a, top_src, alsos)
+    finally:
+        top_src.close()
+        for al in alsos:
+            al.close()
+
+
+def _cmd_recover_body(a, top, alsos):
+    src = top
     os.makedirs(long_path(a.outdir), exist_ok=True)
     RUN["outputs"].append(a.outdir)
     if getattr(a, "select", None):
@@ -6953,8 +7028,8 @@ def cmd_recover(a):
             w = csv.writer(rf)
             w.writerow(["State", "Path", "Size", "Modified", "Condition", "Saved as", "MFT record"])
             for r, comps, name, deleted in chosen:
-                top = "Deleted" if deleted else "Existing"
-                d = os.path.join(root, top, *comps)
+                state_dir = "Deleted" if deleted else "Existing"
+                d = os.path.join(root, state_dir, *comps)
                 out = os.path.join(d, name)
                 key = out.lower()
                 k = 1
@@ -6970,7 +7045,9 @@ def cmd_recover(a):
                 saved = ""
                 if not a.list_only:
                     if a.resume and os.path.isfile(long_path(out)) and os.path.getsize(long_path(out)) == r.size:
-                        w.writerow([top, "/".join(comps + [name]), r.size, "", cond, "(from earlier run)", r.recno])
+                        w.writerow([state_dir, "/".join(comps + [name]), r.size,
+                                    time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)) if mt else "",
+                                    cond, "(from earlier run)", r.recno])
                         done_bytes += r.size
                         continue
                     try:
@@ -6983,15 +7060,20 @@ def cmd_recover(a):
                         if mt:
                             try:
                                 os.utime(long_path(out), (r.atime or mt, mt))
-                            except OSError:
+                            except (OSError, OverflowError, ValueError):
                                 pass
                         saved = os.path.relpath(out, a.outdir)
                         grand["files"] += 1
                         grand["bytes"] += r.size
                     except Exception as e:
+                        try:
+                            if os.path.exists(long_path(out)):
+                                os.remove(long_path(out))
+                        except OSError:
+                            pass
                         saved = "FAILED: %s" % e
                         grand["failed"] += 1
-                w.writerow([top, "/".join(comps + [name]), r.size,
+                w.writerow([state_dir, "/".join(comps + [name]), r.size,
                             time.strftime("%Y-%m-%d %H:%M", time.localtime(mt)) if mt else "",
                             cond, saved, r.recno])
                 done_bytes += r.size
@@ -8540,6 +8622,10 @@ def smart_path(ext, meta, st):
 
 
 def cmd_carve(a):
+    if a.align < 1:
+        sys.exit("--align must be at least 1.")
+    if not getattr(a, "allow_same_disk", False):
+        _check_same_disk([a.image], a.outdir)
     src = open_source(a.image, a.map)
     carvers = CARVERS
     if a.types:
@@ -8629,12 +8715,21 @@ def cmd_carve(a):
                 used.add(os.path.join(d, name).lower())
                 if why:
                     named += 1
-                with open(long_path(os.path.join(d, name)), "wb") as f:
-                    done = 0
-                    while done < size:
-                        k = min(8 * MiB, size - done)
-                        f.write(src.read(st + done, k))
-                        done += k
+                out_path = long_path(os.path.join(d, name))
+                try:
+                    with open(out_path, "wb") as f:
+                        done = 0
+                        while done < size:
+                            k = min(8 * MiB, size - done)
+                            f.write(src.read(st + done, k))
+                            done += k
+                except Exception:
+                    try:
+                        if os.path.exists(out_path):
+                            os.remove(out_path)
+                    except OSError:
+                        pass
+                    raise
                 cond = "has unreadable sectors" if src.damaged(st, size) else "good"
                 if note:
                     cond = note if cond == "good" else cond + "; " + note
@@ -8650,6 +8745,7 @@ def cmd_carve(a):
         print("\nStopped at offset %d. Resume with --start %d" % (pos, pos))
     finally:
         report.close()
+        src.close()
     prog.done()
     print("Carved: " + (", ".join("%s %d" % kv for kv in sorted(counts.items())) or "nothing"))
     total = sum(counts.values())
@@ -9969,6 +10065,17 @@ def same_disk(source, dest):
     return norm(src) == norm(d)
 
 
+def _check_same_disk(sources, dest, allow=False):
+    if allow:
+        return
+    for s in sources:
+        if same_disk(s, dest):
+            sys.exit(
+                "Refusing to write to the same physical drive being recovered (%s -> %s).\n"
+                "Choose a destination on a different drive, or pass --allow-same-disk to override." % (s, dest)
+            )
+
+
 # ---- keeping the computer awake, and telling the user when it's done
 
 class Awake:
@@ -10084,19 +10191,29 @@ def recovered_files(dest):
 
 
 def find_duplicates(dest, progress=None):
-    """Groups of identical files: [(the one to keep, [copies])]. Same size first, then SHA-1 of the content."""
-    import hashlib
+    """Groups of identical files: [(the one to keep, [copies])]. Same size first, then 64 KiB prefix, then SHA-1."""
     by_size = {}
     for p in recovered_files(dest):
         try:
-            sz = os.path.getsize(p)
+            sz = os.path.getsize(long_path(p))
         except OSError:
             continue
         if sz:
             by_size.setdefault(sz, []).append(p)
+    # Fast pre-filter: only full-hash files that share the same (size, 64 KiB prefix hash)
+    by_prefix = {}
+    candidates = [(sz, p) for sz, lst in by_size.items() if len(lst) > 1 for p in lst]
+    for sz, p in candidates:
+        try:
+            with open(long_path(p), "rb") as f:
+                head = f.read(65536)
+        except OSError:
+            continue
+        ph = hashlib.sha1(head).digest()
+        by_prefix.setdefault((sz, ph), []).append(p)
     groups = {}
-    todo = [p for lst in by_size.values() if len(lst) > 1 for p in lst]
-    for n, p in enumerate(todo):
+    todo = [(sz, p) for (sz, _ph), lst in by_prefix.items() if len(lst) > 1 for p in lst]
+    for n, (sz, p) in enumerate(todo):
         h = hashlib.sha1()
         try:
             with open(long_path(p), "rb") as f:
@@ -10104,7 +10221,7 @@ def find_duplicates(dest, progress=None):
                     h.update(chunk)
         except OSError:
             continue
-        groups.setdefault((os.path.getsize(p), h.hexdigest()), []).append(p)
+        groups.setdefault((sz, h.hexdigest()), []).append(p)
         if progress:
             progress(n + 1, len(todo))
 
@@ -10151,19 +10268,24 @@ def write_html_report(dest):
     if os.path.exists(carve):
         reports.append(carve)
     tops = [d for d in os.listdir(dest) if os.path.isdir(os.path.join(dest, d))] if os.path.isdir(dest) else []
+    existing_rels = set()
+    for root_dir, _dirs, files in os.walk(dest):
+        for fn in files:
+            existing_rels.add(os.path.relpath(os.path.join(root_dir, fn), dest).replace(os.sep, "/"))
     for rp in reports:
         prefix = os.path.basename(rp)[:-len("_report.csv")]
-        with open(rp, encoding="utf-8-sig", newline="") as f:
+        with open(long_path(rp), encoding="utf-8-sig", newline="") as f:
             for r in csv.DictReader(f):
                 saved = r.get("Saved as") if rp != carve else r.get("File")
                 if not saved or saved.startswith("FAILED") or saved.endswith("(from earlier run)"):
                     continue
                 path = ((r.get("State") + "/") if r.get("State") else "") + (r.get("Path") or r.get("File") or "")
-                cands = [os.path.join(dest, "Carved", saved)] if rp == carve else \
-                    [os.path.join(dest, saved), os.path.join(dest, prefix, saved)] + [os.path.join(dest, t, saved) for t in tops]
-                cands += [os.path.join(dest, COPIES_DIR, os.path.relpath(c, dest)) for c in cands]
-                real = next((c for c in cands if os.path.exists(c)), None)
-                link = quote(os.path.relpath(real, dest).replace(os.sep, "/")) if real else ""
+                saved_norm = saved.replace(os.sep, "/")
+                cands = ["Carved/" + saved_norm] if rp == carve else \
+                    [saved_norm, prefix + "/" + saved_norm] + [t + "/" + saved_norm for t in tops]
+                cands += [COPIES_DIR + "/" + c for c in cands]
+                real = next((c for c in cands if c in existing_rels), None)
+                link = quote(real) if real else ""
                 rows.append((path, r.get("Size", ""), r.get("Modified", ""), r.get("Condition", "good"), link,
                              category_of(path)))
     names = dict(CATS)
@@ -10178,7 +10300,7 @@ def write_html_report(dest):
         name = html.escape(path)
         cell = '<a href="%s">%s</a>' % (link, name) if link else name
         body.append('<tr data-c="%s" class="%s"><td>%s</td><td data-s="%s">%s</td><td>%s</td><td>%s</td></tr>' % (
-            cat, "ok" if cond == "good" else "bad", cell, size or 0, hs, html.escape(mod or ""), html.escape(tr(cond))))
+            cat, "ok" if cond == "good" else "bad", cell, html.escape(str(size or 0)), hs, html.escape(mod or ""), html.escape(tr(cond))))
     page = """<!DOCTYPE html><html><head><meta charset="utf-8"><title>Meetchi report</title>
 <style>
 body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:24px;color:#163a3d;background:#f4f7f6}
@@ -13039,6 +13161,7 @@ def main():
     p.add_argument("--sparse", action="store_true",
                    help="don't write blocks that are all zeros, so the image only uses the space the data needs "
                         "(the image must be on a drive or NAS that supports sparse files)")
+    p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_image)
 
     p = sp.add_parser("rescue", help="targeted rescue of a failing drive: read only the old file records, folders "
@@ -13054,6 +13177,7 @@ def main():
     p.add_argument("--types", help="only these file types, e.g. jpg,heic,mp4")
     p.add_argument("--list-only", action="store_true", help="files step: only write the report, copy nothing")
     p.add_argument("--offset", type=int, help="data volume start in bytes (default: the biggest ext4 partition)")
+    p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_rescue)
 
     p = sp.add_parser("health", help="check a drive's health (SMART) and explain it")
@@ -13093,6 +13217,7 @@ def main():
     p.add_argument("--thorough", action="store_true",
                    help="APFS and Btrfs: also read every block for older folder records (finds more deleted "
                         "files and rebuilds badly damaged drives; slow)")
+    p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_recover)
 
     p = sp.add_parser("ios-backup", help="get photos, WhatsApp media and files out of an iPhone/iPad backup")
@@ -13120,6 +13245,7 @@ def main():
                    help="name files by type and position only, without reading dates, titles or tags")
     p.add_argument("--start", type=int, default=0)
     p.add_argument("--end", type=int, default=0)
+    p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_carve)
 
     p = sp.add_parser("lang-template", help="write a translation template for adding a new language")
