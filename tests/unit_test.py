@@ -49,6 +49,7 @@ class TestHelpers(unittest.TestCase):
         from meetchi_pkg.reports import write_json_manifest, sha256_file
         from meetchi_pkg.vss import parse_vss_output
         from meetchi_pkg.carvers import cmd_carve
+        from meetchi_pkg.verify import verify_file, verify_directory
         self.assertEqual(meetchi_pkg.VERSION, meetchi.VERSION)
         self.assertIs(Source, meetchi.Source)
         self.assertIs(RescueMap, meetchi.RescueMap)
@@ -56,6 +57,16 @@ class TestHelpers(unittest.TestCase):
         self.assertIs(sha256_file, meetchi.sha256_file)
         self.assertIs(parse_vss_output, meetchi.parse_vss_output)
         self.assertIs(cmd_carve, meetchi.cmd_carve)
+        self.assertIs(verify_file, meetchi.verify_file)
+        self.assertIs(verify_directory, meetchi.verify_directory)
+
+    def test_date_and_exclude_filters(self):
+        ts = meetchi._parse_date_filter("2025-06-15")
+        self.assertIsNotNone(ts)
+        with self.assertRaises(SystemExit):
+            meetchi._parse_date_filter("not-a-date")
+        self.assertTrue(meetchi._match_exclude("Users/a/temp.tmp", ["*.tmp", "node_modules"]))
+        self.assertFalse(meetchi._match_exclude("Users/a/photo.jpg", ["*.tmp", "node_modules"]))
 
 
 class TestSourceAndRescueMap(unittest.TestCase):
@@ -273,6 +284,70 @@ class TestDuplicatesAndReports(unittest.TestCase):
             sys.stdout = old
         eta_str = buf.getvalue().split("ETA ")[1].split()[0]
         self.assertGreater(int(eta_str.split(":")[0]), 24)
+
+
+class TestVerifier(unittest.TestCase):
+    def test_verify_formats_and_move_corrupt(self):
+        import json, sqlite3, zlib
+        with tempfile.TemporaryDirectory() as td:
+            # Valid JPEG
+            ok_jpg = os.path.join(td, "ok.jpg")
+            with open(ok_jpg, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xd9")
+            # Truncated JPEG
+            bad_jpg = os.path.join(td, "trunc.jpg")
+            with open(bad_jpg, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0\x00\x10JFIF")
+            # Valid PNG with real CRC
+            ihdr = b"IHDR" + b"\x00" * 13
+            iend = b"IEND"
+            ok_png = os.path.join(td, "ok.png")
+            with open(ok_png, "wb") as f:
+                f.write(
+                    b"\x89PNG\r\n\x1a\n"
+                    + struct.pack(">I", 13) + ihdr + struct.pack(">I", zlib.crc32(ihdr))
+                    + struct.pack(">I", 0) + iend + struct.pack(">I", zlib.crc32(iend))
+                )
+            # Corrupt PNG (bad CRC)
+            bad_png = os.path.join(td, "badcrc.png")
+            with open(bad_png, "wb") as f:
+                f.write(
+                    b"\x89PNG\r\n\x1a\n"
+                    + struct.pack(">I", 13) + ihdr + b"\x00\x00\x00\x00"
+                    + struct.pack(">I", 0) + iend + struct.pack(">I", zlib.crc32(iend))
+                )
+            # Valid ZIP
+            ok_zip = os.path.join(td, "ok.zip")
+            with zipfile.ZipFile(ok_zip, "w") as zf:
+                zf.writestr("hello.txt", b"hello world")
+            # Valid PDF
+            ok_pdf = os.path.join(td, "ok.pdf")
+            with open(ok_pdf, "wb") as f:
+                f.write(b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n")
+            # Valid SQLite
+            ok_db = os.path.join(td, "ok.sqlite")
+            conn = sqlite3.connect(ok_db)
+            conn.execute("CREATE TABLE t(x INT)")
+            conn.commit()
+            conn.close()
+
+            self.assertEqual(meetchi.verify_file(ok_jpg)[0], "valid")
+            self.assertEqual(meetchi.verify_file(bad_jpg)[0], "truncated")
+            self.assertEqual(meetchi.verify_file(ok_png)[0], "valid")
+            self.assertEqual(meetchi.verify_file(bad_png)[0], "corrupt")
+            self.assertEqual(meetchi.verify_file(ok_zip)[0], "valid")
+            self.assertEqual(meetchi.verify_file(ok_pdf)[0], "valid")
+            self.assertEqual(meetchi.verify_file(ok_db)[0], "valid")
+
+            counts, rep = meetchi.verify_directory(td, move_corrupt=True, write_json=True)
+            self.assertEqual(counts["valid"], 5)
+            self.assertEqual(counts["truncated"], 1)
+            self.assertEqual(counts["corrupt"], 1)
+            self.assertTrue(os.path.exists(rep))
+            self.assertTrue(os.path.exists(os.path.join(td, "verify_manifest.json")))
+            self.assertFalse(os.path.exists(bad_jpg))
+            self.assertTrue(os.path.exists(os.path.join(td, meetchi.CORRUPT_DIR, "trunc.jpg")))
+            self.assertTrue(os.path.exists(os.path.join(td, meetchi.CORRUPT_DIR, "badcrc.png")))
 
 
 if __name__ == "__main__":

@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "2.7"
+VERSION = "3.0"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -6882,6 +6882,32 @@ def parse_exts(text):
     return out
 
 
+def _parse_date_filter(s):
+    """Parse YYYY-MM-DD or YYYY-MM-DD HH:MM into a Unix timestamp, or raise SystemExit."""
+    if not s:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return time.mktime(time.strptime(s.strip(), fmt))
+        except ValueError:
+            pass
+    sys.exit("Invalid date '%s'. Use YYYY-MM-DD or 'YYYY-MM-DD HH:MM'." % s)
+
+
+def _match_exclude(path, patterns):
+    """True if path or its basename matches any fnmatch pattern in patterns."""
+    if not patterns:
+        return False
+    import fnmatch
+    base = os.path.basename(path).lower()
+    full = path.lower()
+    for pat in patterns:
+        p = pat.strip().lower()
+        if p and (fnmatch.fnmatch(base, p) or fnmatch.fnmatch(full, p)):
+            return True
+    return False
+
+
 def cmd_recover(a):
     if not a.list_only and not getattr(a, "allow_same_disk", False):
         _check_same_disk([a.image] + (getattr(a, "also", None) or []), a.outdir)
@@ -7019,6 +7045,10 @@ def _cmd_recover_body(a, top, alsos):
         report_path = os.path.join(a.outdir, "Volume%d_report.csv" % vi)
         chosen = []
         n_live = n_del = 0
+        after_ts = _parse_date_filter(getattr(a, "after", None))
+        before_ts = _parse_date_filter(getattr(a, "before", None))
+        max_sz = getattr(a, "max_size", 0) or 0
+        excl = [p for p in (getattr(a, "exclude", None) or "").split(",") if p.strip()]
         for r, comps, name, deleted, orphan in fs.files(a.include_system):
             if deleted:
                 n_del += 1
@@ -7032,11 +7062,23 @@ def _cmd_recover_body(a, top, alsos):
                 continue
             if a.min_size and r.size < a.min_size:
                 continue
+            if max_sz and r.size > max_sz:
+                continue
             if r.size > fs.vol_size:
                 continue
             full = "/".join(comps + [name])
             if a.contains and a.contains.lower() not in full.lower():
                 continue
+            if excl and _match_exclude(full, excl):
+                continue
+            if after_ts is not None or before_ts is not None:
+                mt_chk = r.mtime or (r.best_name()[4])
+                if mt_chk is None:
+                    continue
+                if after_ts is not None and mt_chk < after_ts:
+                    continue
+                if before_ts is not None and mt_chk > before_ts:
+                    continue
             if not selected(("Deleted/" if deleted else "Existing/") + full):
                 continue
             chosen.append((r, comps, name, deleted))
@@ -7114,6 +7156,9 @@ def _cmd_recover_body(a, top, alsos):
             print("Manifest: %s" % mp)
             if sp:
                 print("SHA-256 : %s" % sp)
+        if getattr(a, "verify", False):
+            verify_directory(a.outdir, move_corrupt=getattr(a, "move_corrupt", False),
+                             write_json=getattr(a, "json", False))
 
 
 # --------------------------------------------------------------------------
@@ -8838,6 +8883,9 @@ def cmd_carve(a):
         print("Manifest: %s" % mp)
         if sp:
             print("SHA-256 : %s" % sp)
+    if getattr(a, "verify", False):
+        verify_directory(a.outdir, move_corrupt=getattr(a, "move_corrupt", False),
+                         write_json=getattr(a, "json", False))
 
 
 # --------------------------------------------------------------------------
@@ -10549,6 +10597,231 @@ def cmd_report(a):
         print("Manifest: %s" % mp)
         if sp:
             print("SHA-256 : %s" % sp)
+    if getattr(a, "verify", False):
+        verify_directory(a.outdir, move_corrupt=getattr(a, "move_corrupt", False),
+                         write_json=getattr(a, "json", False))
+
+
+CORRUPT_DIR = "_Corrupt or incomplete"
+
+
+def verify_file(path):
+    """Structurally verify a recovered/carved file. Returns (status, detail).
+    status is one of: 'valid', 'truncated', 'corrupt', 'unverified'."""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    lp = long_path(path)
+    try:
+        sz = os.path.getsize(lp)
+    except OSError as e:
+        return "corrupt", str(e)
+    if sz == 0:
+        return "corrupt", "empty file (0 bytes)"
+
+    try:
+        if ext in ("jpg", "jpeg"):
+            with open(lp, "rb") as f:
+                head = f.read(2)
+                if head != b"\xff\xd8":
+                    return "corrupt", "missing JPEG SOI header"
+                f.seek(max(0, sz - 64))
+                tail = f.read(64)
+            if b"\xff\xd9" not in tail:
+                return "truncated", "missing JPEG EOI marker"
+            return "valid", "JPEG SOI/EOI ok"
+
+        if ext == "png":
+            with open(lp, "rb") as f:
+                if f.read(8) != b"\x89PNG\r\n\x1a\n":
+                    return "corrupt", "missing PNG signature"
+                saw_ihdr = saw_iend = False
+                while True:
+                    hdr = f.read(8)
+                    if not hdr:
+                        break
+                    if len(hdr) < 8:
+                        return "truncated", "truncated PNG chunk header"
+                    length = int.from_bytes(hdr[:4], "big")
+                    ctype = hdr[4:8]
+                    if length > 256 * MiB:
+                        return "corrupt", "implausible PNG chunk length"
+                    data = f.read(length)
+                    crc_b = f.read(4)
+                    if len(data) < length or len(crc_b) < 4:
+                        return "truncated", "truncated PNG chunk data"
+                    if zlib.crc32(ctype + data) != int.from_bytes(crc_b, "big"):
+                        return "corrupt", "PNG CRC mismatch in %s" % ctype.decode("ascii", "replace")
+                    if not saw_ihdr and ctype != b"IHDR":
+                        return "corrupt", "first PNG chunk is not IHDR"
+                    if ctype == b"IHDR":
+                        saw_ihdr = True
+                    elif ctype == b"IEND":
+                        saw_iend = True
+                        break
+            if not saw_ihdr:
+                return "corrupt", "missing PNG IHDR"
+            if not saw_iend:
+                return "truncated", "missing PNG IEND"
+            return "valid", "PNG chunks and CRCs ok"
+
+        if ext == "gif":
+            with open(lp, "rb") as f:
+                head = f.read(6)
+                if head not in (b"GIF87a", b"GIF89a"):
+                    return "corrupt", "missing GIF header"
+                f.seek(max(0, sz - 16))
+                tail = f.read(16)
+            if not tail.rstrip(b"\x00").endswith(b";"):
+                return "truncated", "missing GIF trailer"
+            return "valid", "GIF header and trailer ok"
+
+        if ext == "pdf":
+            with open(lp, "rb") as f:
+                head = f.read(1024)
+                if b"%PDF-" not in head:
+                    return "corrupt", "missing %PDF- header"
+                f.seek(max(0, sz - 2048))
+                tail = f.read(2048)
+            if b"%%EOF" not in tail:
+                return "truncated", "missing %%EOF marker"
+            return "valid", "PDF header and EOF ok"
+
+        if ext in ("zip", "docx", "xlsx", "pptx", "odt", "ods", "odp"):
+            import zipfile
+            try:
+                with zipfile.ZipFile(lp, "r") as zf:
+                    bad = zf.testzip()
+                    if bad is not None:
+                        return "corrupt", "bad CRC in archive member %s" % bad
+                return "valid", "ZIP central directory and CRCs ok"
+            except zipfile.BadZipFile as e:
+                return "corrupt", "invalid ZIP: %s" % e
+
+        if ext in ("sqlite", "db"):
+            with open(lp, "rb") as f:
+                if f.read(16) != b"SQLite format 3\x00":
+                    return "corrupt", "missing SQLite header"
+            import sqlite3
+            try:
+                uri = "file:%s?mode=ro" % path.replace("\\", "/").replace("?", "%3F").replace("#", "%23")
+                conn = sqlite3.connect(uri, uri=True)
+                try:
+                    res = conn.execute("PRAGMA quick_check").fetchone()
+                    if res and res[0] == "ok":
+                        return "valid", "SQLite quick_check ok"
+                    return "corrupt", "SQLite quick_check: %s" % (res[0] if res else "failed")
+                finally:
+                    conn.close()
+            except sqlite3.Error as e:
+                return "corrupt", "SQLite error: %s" % e
+
+        if ext in ("wav", "avi", "webp"):
+            with open(lp, "rb") as f:
+                hdr = f.read(12)
+            if len(hdr) < 12 or hdr[:4] != b"RIFF":
+                return "corrupt", "missing RIFF header"
+            declared = int.from_bytes(hdr[4:8], "little") + 8
+            if sz < declared:
+                return "truncated", "RIFF truncated (%d < %d)" % (sz, declared)
+            return "valid", "RIFF size ok"
+
+        if ext in ("mp4", "mov", "m4a", "3gp"):
+            boxes = set()
+            with open(lp, "rb") as f:
+                pos = 0
+                while pos + 8 <= sz:
+                    f.seek(pos)
+                    bh = f.read(8)
+                    if len(bh) < 8:
+                        break
+                    bsz = int.from_bytes(bh[:4], "big")
+                    btype = bh[4:8]
+                    if bsz == 1:
+                        ext_sz = f.read(8)
+                        if len(ext_sz) < 8:
+                            return "truncated", "truncated 64-bit MP4 box"
+                        bsz = int.from_bytes(ext_sz, "big")
+                    elif bsz == 0:
+                        bsz = sz - pos
+                    if bsz < 8 or pos + bsz > sz:
+                        return "truncated", "truncated MP4 box %s" % btype.decode("ascii", "replace")
+                    boxes.add(btype)
+                    pos += bsz
+            if b"ftyp" not in boxes:
+                return "corrupt", "missing ftyp box"
+            if b"moov" not in boxes or b"mdat" not in boxes:
+                return "truncated", "missing moov or mdat box"
+            return "valid", "MP4 ftyp/moov/mdat ok"
+
+        if ext == "mp3":
+            with open(lp, "rb") as f:
+                head = f.read(4)
+            if head[:3] == b"ID3" or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+                return "valid", "MP3 header ok"
+            return "corrupt", "missing ID3 or MPEG sync"
+    except OSError as e:
+        return "corrupt", str(e)
+
+    return "unverified", "format not checked"
+
+
+def verify_directory(dest, move_corrupt=False, workers=None, write_json=False):
+    """Verify all recovered/carved files in dest, write verify_report.csv, optionally move broken files."""
+    import json
+    import shutil
+    from concurrent.futures import ThreadPoolExecutor
+    files = [p for p in recovered_files(dest)
+             if os.path.relpath(p, dest).split(os.sep)[0] != CORRUPT_DIR]
+    max_w = workers or min(8, (os.cpu_count() or 2) * 2)
+    if max_w > 1 and len(files) > 1:
+        with ThreadPoolExecutor(max_workers=max_w) as ex:
+            results = list(ex.map(verify_file, files))
+    else:
+        results = [verify_file(p) for p in files]
+
+    counts = {"valid": 0, "truncated": 0, "corrupt": 0, "unverified": 0}
+    rep_path = os.path.join(dest, "verify_report.csv")
+    entries = []
+    moved = 0
+    with open(long_path(rep_path), "w", newline="", encoding="utf-8-sig") as rf:
+        w = csv.writer(rf)
+        w.writerow(["File", "Size", "Status", "Detail", "Moved to"])
+        for p, (status, detail) in zip(files, results):
+            counts[status] = counts.get(status, 0) + 1
+            rel = os.path.relpath(p, dest)
+            try:
+                sz = os.path.getsize(long_path(p))
+            except OSError:
+                sz = 0
+            moved_to = ""
+            if move_corrupt and status in ("corrupt", "truncated"):
+                target = os.path.join(dest, CORRUPT_DIR, rel)
+                try:
+                    os.makedirs(long_path(os.path.dirname(target)), exist_ok=True)
+                    shutil.move(long_path(p), long_path(target))
+                    moved_to = os.path.relpath(target, dest)
+                    moved += 1
+                except OSError:
+                    pass
+            w.writerow([rel, sz, status, detail, moved_to])
+            entries.append({"file": rel.replace(os.sep, "/"), "size": sz, "status": status, "detail": detail,
+                            "moved_to": moved_to.replace(os.sep, "/") if moved_to else ""})
+
+    if write_json:
+        jpath = os.path.join(dest, "verify_manifest.json")
+        with open(long_path(jpath), "w", encoding="utf-8") as jf:
+            json.dump({"version": VERSION, "summary": counts, "entries": entries}, jf, indent=2)
+
+    print("Verified %d files: valid=%d, truncated=%d, corrupt=%d, unverified=%d" % (
+        len(files), counts["valid"], counts["truncated"], counts["corrupt"], counts["unverified"]))
+    if move_corrupt and moved:
+        print("Moved %d broken files into '%s'." % (moved, CORRUPT_DIR))
+    print("Verify report: %s" % rep_path)
+    return counts, rep_path
+
+
+def cmd_verify(a):
+    verify_directory(a.outdir, move_corrupt=a.move_corrupt, workers=getattr(a, "workers", None),
+                     write_json=getattr(a, "json", False))
 
 
 def cmd_duplicates(a):
@@ -13473,7 +13746,11 @@ def main():
     p.add_argument("--existing-only", action="store_true")
     p.add_argument("--ext", help="only these types, e.g. jpg,docx or groups: photos,videos,music,documents,archives,email")
     p.add_argument("--contains", help="only paths containing this text, e.g. Users/Imran/Pictures")
+    p.add_argument("--exclude", help="skip paths matching comma-separated patterns, e.g. *.tmp,node_modules")
     p.add_argument("--min-size", type=int, default=0, help="skip files smaller than this many bytes")
+    p.add_argument("--max-size", type=int, default=0, help="skip files larger than this many bytes")
+    p.add_argument("--after", help="only files modified on/after this date (YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
+    p.add_argument("--before", help="only files modified on/before this date (YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
     p.add_argument("--include-system", action="store_true", help="also recover $Extend and System Volume Information")
     p.add_argument("--list-only", action="store_true", help="only write the report, copy nothing")
     p.add_argument("--resume", action="store_true",
@@ -13490,6 +13767,7 @@ def main():
                         "files and rebuilds badly damaged drives; slow)")
     p.add_argument("--json", action="store_true", help="write manifest.json alongside the CSV report")
     p.add_argument("--sha256", action="store_true", help="compute SHA-256 checksums and write SHA256SUMS.txt + manifest.json")
+    p.add_argument("--verify", action="store_true", help="structurally verify recovered files after copying")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_recover)
 
@@ -13522,6 +13800,7 @@ def main():
     p.add_argument("--workers", type=int, default=0, help="parallel worker threads for signature scanning (0 = auto)")
     p.add_argument("--json", action="store_true", help="write manifest.json alongside carve_report.csv")
     p.add_argument("--sha256", action="store_true", help="compute SHA-256 checksums and write SHA256SUMS.txt + manifest.json")
+    p.add_argument("--verify", action="store_true", help="structurally verify carved files after carving")
     p.add_argument("--allow-same-disk", action="store_true", help=argparse.SUPPRESS)
     p.set_defaults(fn=cmd_carve)
 
@@ -13545,6 +13824,13 @@ def main():
     p.add_argument("--move", action="store_true", help="move the copies into a 'Copies of other files' folder")
     p.add_argument("--workers", type=int, default=0, help="parallel worker threads for hashing (0 = auto)")
     p.set_defaults(fn=cmd_duplicates)
+
+    p = sp.add_parser("verify", help="structurally verify recovered/carved files (JPEG, PNG, GIF, PDF, ZIP/Office, SQLite, MP4, RIFF, MP3)")
+    p.add_argument("outdir")
+    p.add_argument("--move-corrupt", action="store_true", help="move corrupt or truncated files into '_Corrupt or incomplete'")
+    p.add_argument("--json", action="store_true", help="also write verify_manifest.json")
+    p.add_argument("--workers", type=int, default=0, help="parallel worker threads (0 = auto)")
+    p.set_defaults(fn=cmd_verify)
     p = sp.add_parser("version", help="show the version and which optional parts are available")
     p.set_defaults(fn=cmd_version)
 
