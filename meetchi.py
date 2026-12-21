@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "3.0"
+VERSION = "3.1"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 

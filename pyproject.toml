@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "meetchi"
+version = "3.1.0"
+description = "Meetchi - Data recovery for hard drives, SSDs, USB sticks, SD cards, and NAS drives"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [{name = "Imran Malik"}]
+keywords = ["data-recovery", "forensics", "ntfs", "ext4", "carving", "ddrescue"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: System :: Recovery Tools",
+]
+dependencies = []
+
+[project.optional-dependencies]
+full = ["cryptography", "zstandard", "lz4", "Pillow"]
+
+[project.scripts]
+meetchi = "meetchi:main"
+
+[project.urls]
+Homepage = "https://github.com/itsimranmalik/meetchi"
+Releases = "https://github.com/itsimranmalik/meetchi/releases"
+
+[tool.setuptools]
+py-modules = ["meetchi"]
+packages = ["meetchi_pkg"]
