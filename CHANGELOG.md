@@ -1,5 +1,63 @@
 # Changelog
 
+## 3.1
+
+* **Install with pip:** each release now includes a Python package (wheel and source), which adds a `meetchi` command. Install it with the `full` option to include fast encryption, Zstandard, LZ4 and picture previews.
+* **Docker image** for using Meetchi from a terminal. A GitHub workflow builds it for each release.
+
+## 3.0
+
+* **Check recovered files:** `meetchi verify OUTDIR` opens each file and reports whether it is valid, cut short or corrupt.
+  * It checks JPEG, PNG, GIF, PDF, ZIP, Word, Excel, PowerPoint, OpenDocument, SQLite, WAV, AVI, WEBP, MP4, MOV and MP3 files. Other types are listed as unverified.
+  * For JPEG, GIF, PDF and MP3 files it only looks at the start or end of the file, so damage in the middle can be missed.
+  * The results go to `verify_report.csv`. Add `--json` for a JSON copy.
+  * `--move-corrupt` moves broken files into a "_Corrupt or incomplete" folder. Nothing is deleted.
+  * Add `--verify` to `recover` or `carve` to run the check at the end.
+* **More filters for `recover`** on Windows (NTFS) drives: `--after` and `--before` for dates, `--max-size`, and `--exclude` for patterns such as `*.tmp`. Other file systems ignore these four options for now.
+
+## 2.7
+
+* **For developers:** a `meetchi_pkg` package gives Python scripts access to Meetchi's functions. `meetchi.py` still works by itself.
+
+## 2.6
+
+* **Windows shadow copies:** `meetchi vss` lists the Volume Shadow Copies on the computer, or on one drive with `meetchi vss C:`.
+* **Read only check:** on macOS and Linux, Meetchi now confirms that the drive was opened read only before it reads anything.
+
+## 2.5
+
+* **File list and checksums:** add `--json` to `recover`, `carve` or `report` to write `manifest.json`, which lists every recovered file with its size, date and condition. `--sha256` adds a SHA-256 checksum for each file and writes `SHA256SUMS.txt`.
+
+## 2.4
+
+* **Resume a deep scan:** `carve` saves its place every 30 seconds and when you press Ctrl+C. Run it again with `--resume` to carry on.
+
+## 2.3
+
+* **Parallel work:** the deep scan and the search for identical files now use several processor threads. `--workers` sets how many.
+
+## 2.2
+
+* **For developers:** added unit tests in `tests/unit_test.py`. Nothing changes in the app.
+
+## 2.1
+
+* **Rescue a failing My Cloud Home or ext4 drive:** `meetchi rescue` reads only the old file records, folders and files you need.
+  * Everything it reads is kept in an image, so no part of the drive is read twice. You can stop and carry on later.
+  * It copies photos first, then videos, then documents.
+  * If the My Cloud Home index is lost, files keep their names where the old folders still give them. The rest are sorted by type and date.
+* **Imaging:**
+  * The first pass skips areas that read slowly and comes back to them at the end. `--slow` sets the limit in seconds.
+  * `--sparse` leaves out blocks that are all zeros, so the image takes less space.
+* **ext4 drives with a wiped main record** are now found from a backup copy of it.
+* **Same drive guard:** the `image`, `recover`, `carve` and `rescue` commands refuse to save onto the drive being recovered.
+* **Fixes:**
+  * Recovering a drive with more than one volume no longer goes wrong after the first NTFS volume.
+  * A file that fails partway through copying is removed, so no half written file is left behind.
+  * Time left is shown correctly when it is over 24 hours.
+  * Reports keep each file's date when a recovery is resumed.
+* **Faster** reports and searches for identical files.
+
 ## 2.0
 
 * **ZFS pools (TrueNAS, FreeNAS, Proxmox, Ubuntu on ZFS):** select all of the pool's drives together and Meetchi reads the pool itself, without the NAS.
