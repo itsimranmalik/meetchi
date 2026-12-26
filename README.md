@@ -8,6 +8,12 @@
 <p align="center"><b>Free data recovery for hard drives, SSDs, USB sticks and memory cards.</b><br>
 Windows, macOS and Linux. Reads the damaged drive and never writes to it.</p>
 
+<p align="center"><b>Download:</b>
+<a href="https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-Windows.zip">Windows</a> ·
+<a href="https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-macOS.zip">macOS</a> ·
+<a href="https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-Linux.tar.gz">Linux</a><br>
+<a href="#download-and-run">How to open it</a></p>
+
 *Meetchi* (மீட்சி) is Tamil for recovery: getting back something that was lost.
 
 ## What it recovers
@@ -90,14 +96,14 @@ For Linux LUKS, unlock the drive with `cryptsetup open`, then use `/dev/mapper/N
 
 ## Download and run
 
-Download the app for your system from the **Actions** tab, or from **Releases** once a version is tagged.
+Download the app for your system below. These links always give you the latest version, and older ones are on the [Releases page](https://github.com/itsimranmalik/meetchi/releases).
 You don't need to install Python for these.
 
 | System | File | How to open it |
 |---|---|---|
-| Windows 10/11 | `Meetchi-Windows.zip` | Unzip it and double-click `Meetchi.exe`. Allow the Administrator prompt. |
-| macOS | `Meetchi-macOS.zip` | Unzip it, then right-click `Meetchi` and choose Open the first time. When you start a recovery from a drive, macOS asks for your password. |
-| Linux | `Meetchi-Linux.tar.gz` | Extract it and run `./meetchi`. A password prompt appears when it reads a drive. |
+| Windows 10/11 | [`Meetchi-Windows.zip`](https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-Windows.zip) | Unzip it and double-click `Meetchi.exe`. Allow the Administrator prompt. |
+| macOS | [`Meetchi-macOS.zip`](https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-macOS.zip) | Unzip it, then right-click `Meetchi` and choose Open the first time. When you start a recovery from a drive, macOS asks for your password. |
+| Linux | [`Meetchi-Linux.tar.gz`](https://github.com/itsimranmalik/meetchi/releases/latest/download/Meetchi-Linux.tar.gz) | Extract it and run `./meetchi`. A password prompt appears when it reads a drive. |
 
 The apps are not code-signed yet:
 
