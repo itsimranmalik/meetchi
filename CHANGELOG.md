@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.1
+
+* **Windows download without a zip:** each release now includes `Meetchi.exe` as its own file. The zip is still there.
+* **Fixed the `recover` filters:**
+  * `--after`, `--before`, `--max-size` and `--exclude` now work on every type of drive. Before, they were ignored on anything except NTFS.
+  * `--min-size` now also works on ext4 and My Cloud Home drives.
+  * `--exclude` now matches folder names, so `--exclude node_modules` skips everything in that folder.
+  * `--before 2025-06-15` now includes files from that day.
+  * When a date filter is used, files with no known date are left out.
+* **README:** direct download links for Windows, macOS and Linux.
+
 ## 3.1
 
 * **Install with pip:** each release now includes a Python package (wheel and source), which adds a `meetchi` command. Install it with the `full` option to include fast encryption, Zstandard, LZ4 and picture previews.
@@ -13,7 +24,7 @@
   * The results go to `verify_report.csv`. Add `--json` for a JSON copy.
   * `--move-corrupt` moves broken files into a "_Corrupt or incomplete" folder. Nothing is deleted.
   * Add `--verify` to `recover` or `carve` to run the check at the end.
-* **More filters for `recover`** on Windows (NTFS) drives: `--after` and `--before` for dates, `--max-size`, and `--exclude` for patterns such as `*.tmp`. Other file systems ignore these four options for now.
+* **More filters for `recover`** on Windows (NTFS) drives: `--after` and `--before` for dates, `--max-size`, and `--exclude` for patterns such as `*.tmp`. Other file systems ignore these four options until 3.1.1.
 
 ## 2.7
 

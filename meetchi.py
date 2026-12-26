@@ -59,7 +59,7 @@ import time
 import zlib
 from collections import OrderedDict
 
-VERSION = "3.1"
+VERSION = "3.1.1"
 IS_WIN = os.name == "nt"
 MiB = 1 << 20
 
@@ -1922,11 +1922,23 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
                 continue
             keep.append((comps, no, r, cid))
         todo = keep
+    def mtime_of(r, ino):
+        v = (r or {}).get("mtime")
+        return (v / 1000.0 if v > 1e11 else float(v)) if v else ino.mtime or None
+
+    flt = RecoverFilter(a)
     inodes = {}
     total = 0
+    keep = []
     for comps, no, r, cid in todo:
-        inodes[no] = fs.inode(no)
-        total += inodes[no].size if inodes[no] else 0
+        ino = inodes[no] = fs.inode(no)
+        if ino is not None and not flt.info_ok(ino.size, mtime_of(r, ino)):
+            continue
+        if comps and not flt.path_ok("/".join(comps)):
+            continue
+        keep.append((comps, no, r, cid))
+        total += ino.size if ino else 0
+    todo = keep
     print("  to recover: %d files (%s)%s" % (len(todo), human(total),
           ", %d database entries have no stored file" % missing if missing else ""))
     prog = Progress("Recovering   ", total or 1)
@@ -1938,11 +1950,9 @@ def recover_mch(src, fs, dbdir, filesdir, outdir, a, exts):
         if comps is None:
             head = fs.copy(ino, None, limit=4096)
             comps = ["_files_not_in_database", "%s.%s" % (safe_name(cid), guess_ext(head))]
-        mt = None
-        if r and r.get("mtime"):
-            v = r["mtime"]
-            mt = v / 1000.0 if v > 1e11 else float(v)
-        mt = mt or ino.mtime or None
+            if not flt.path_ok("/".join(comps)):    # its type is only known now
+                continue
+        mt = mtime_of(r, ino)
         sz_note = "; size differs from database" if r and r.get("size") not in (None, ino.size) else ""
         cond = (lambda ino=ino, sz_note=sz_note: ("has unreadable sectors" if fs.damaged(ino) else "good") + sz_note)
         saver.save(comps, ino.size, mt, cond, cid, lambda f, ino=ino: fs.copy(ino, f))
@@ -1964,6 +1974,7 @@ def recover_ext(src, fs, outdir, vi, a, exts):
     saver = Saver(os.path.join(outdir, "Volume%d" % vi), os.path.join(outdir, "Volume%d_report.csv" % vi),
                   a.list_only, src, a.resume)
     todo = []
+    flt = RecoverFilter(a)
     for comps, no in fs.walk():
         comps = [safe_name(c) for c in comps]
         if exts is not None and os.path.splitext(comps[-1])[1].lower().lstrip(".") not in exts:
@@ -1973,7 +1984,7 @@ def recover_ext(src, fs, outdir, vi, a, exts):
         if not selected("/".join(comps)):
             continue
         ino = fs.inode(no)
-        if ino is not None and ino.is_file:
+        if ino is not None and ino.is_file and flt.ok("/".join(comps), ino.size, ino.mtime):
             todo.append((comps, ino))
     total = sum(i.size for c, i in todo)
     print("  %d files (%s)" % (len(todo), human(total)))
@@ -2368,6 +2379,7 @@ def recover_fat(src, fs, outdir, vi, a, exts):
     saver = Saver(os.path.join(outdir, "Volume%d" % vi), os.path.join(outdir, "Volume%d_report.csv" % vi),
                   a.list_only, src, a.resume)
     todo = []
+    flt = RecoverFilter(a)
     n_live = n_del = 0
     for ff in fs.walk():
         if ff.deleted:
@@ -2381,7 +2393,7 @@ def recover_fat(src, fs, outdir, vi, a, exts):
             continue
         if a.contains and a.contains.lower() not in "/".join(ff.comps).lower():
             continue
-        if a.min_size and ff.size < a.min_size:
+        if not flt.ok("/".join(ff.comps), ff.size, ff.mtime):
             continue
         if not selected("/".join(["Deleted" if ff.deleted else "Existing"] + ff.comps)):
             continue
@@ -2426,6 +2438,7 @@ def recover_listing(src, files, outdir, vi, a, exts, counts=None):
     saver = Saver(os.path.join(outdir, "Volume%d" % vi), os.path.join(outdir, "Volume%d_report.csv" % vi),
                   a.list_only, src, a.resume)
     todo = []
+    flt = RecoverFilter(a)
     for mf in files:
         if (a.deleted_only and not mf.deleted) or (a.existing_only and mf.deleted):
             continue
@@ -2435,7 +2448,7 @@ def recover_listing(src, files, outdir, vi, a, exts, counts=None):
         full = "/".join(mf.comps)
         if a.contains and a.contains.lower() not in full.lower():
             continue
-        if a.min_size and mf.size < a.min_size:
+        if not flt.ok(full, mf.size, mf.mtime):
             continue
         if not selected(mf.top + "/" + full):
             continue
@@ -6882,33 +6895,68 @@ def parse_exts(text):
     return out
 
 
-def _parse_date_filter(s):
-    """Parse YYYY-MM-DD or YYYY-MM-DD HH:MM into a Unix timestamp, or raise SystemExit."""
+def _parse_date_filter(s, end=False):
+    """Parse YYYY-MM-DD or YYYY-MM-DD HH:MM into a Unix timestamp, or raise SystemExit.
+    With end=True, a date without a time means the end of that day."""
     if not s:
         return None
-    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d"):
-        try:
-            return time.mktime(time.strptime(s.strip(), fmt))
-        except ValueError:
-            pass
-    sys.exit("Invalid date '%s'. Use YYYY-MM-DD or 'YYYY-MM-DD HH:MM'." % s)
+    try:
+        return time.mktime(time.strptime(s.strip(), "%Y-%m-%d %H:%M"))
+    except (ValueError, OverflowError):
+        pass
+    try:
+        t = time.strptime(s.strip(), "%Y-%m-%d")
+        if end:
+            return time.mktime((t.tm_year, t.tm_mon, t.tm_mday + 1, 0, 0, 0, 0, 0, -1)) - 0.001
+        return time.mktime(t)
+    except (ValueError, OverflowError):
+        sys.exit("Invalid date '%s'. Use YYYY-MM-DD or 'YYYY-MM-DD HH:MM'." % s)
 
 
 def _match_exclude(path, patterns):
-    """True if path or its basename matches any fnmatch pattern in patterns."""
+    """True if the path, or the name of the file or any folder in it, matches any fnmatch pattern in patterns."""
     if not patterns:
         return False
     import fnmatch
-    base = os.path.basename(path).lower()
     full = path.lower()
+    names = full.split("/") + [full]
     for pat in patterns:
-        p = pat.strip().lower()
-        if p and (fnmatch.fnmatch(base, p) or fnmatch.fnmatch(full, p)):
+        p = pat.strip().lower().rstrip("/")
+        if p and any(fnmatch.fnmatchcase(n, p) for n in names):
             return True
     return False
 
 
+class RecoverFilter:
+    """The size, date and exclude options of 'recover', shared by every file system."""
+
+    def __init__(self, a):
+        self.min_size = getattr(a, "min_size", 0) or 0
+        self.max_size = getattr(a, "max_size", 0) or 0
+        self.after = _parse_date_filter(getattr(a, "after", None))
+        self.before = _parse_date_filter(getattr(a, "before", None), end=True)
+        self.exclude = [p for p in (getattr(a, "exclude", None) or "").split(",") if p.strip()]
+
+    def path_ok(self, path):
+        return not _match_exclude(path, self.exclude)
+
+    def info_ok(self, size, mtime):
+        """mtime is a Unix time. A file with no known date is left out when a date option is used."""
+        size = size or 0
+        if size < self.min_size or (self.max_size and size > self.max_size):
+            return False
+        if self.after is None and self.before is None:
+            return True
+        if not mtime:
+            return False
+        return (self.after is None or mtime >= self.after) and (self.before is None or mtime <= self.before)
+
+    def ok(self, path, size, mtime):
+        return self.info_ok(size, mtime) and self.path_ok(path)
+
+
 def cmd_recover(a):
+    RecoverFilter(a)                                # stop on an invalid date before touching the drive
     if not a.list_only and not getattr(a, "allow_same_disk", False):
         _check_same_disk([a.image] + (getattr(a, "also", None) or []), a.outdir)
     top_src = open_source(a.image, a.map)
@@ -7045,10 +7093,7 @@ def _cmd_recover_body(a, top, alsos):
         report_path = os.path.join(a.outdir, "Volume%d_report.csv" % vi)
         chosen = []
         n_live = n_del = 0
-        after_ts = _parse_date_filter(getattr(a, "after", None))
-        before_ts = _parse_date_filter(getattr(a, "before", None))
-        max_sz = getattr(a, "max_size", 0) or 0
-        excl = [p for p in (getattr(a, "exclude", None) or "").split(",") if p.strip()]
+        flt = RecoverFilter(a)
         for r, comps, name, deleted, orphan in fs.files(a.include_system):
             if deleted:
                 n_del += 1
@@ -7060,25 +7105,13 @@ def _cmd_recover_body(a, top, alsos):
                 continue
             if exts is not None and os.path.splitext(name)[1].lower().lstrip(".") not in exts:
                 continue
-            if a.min_size and r.size < a.min_size:
-                continue
-            if max_sz and r.size > max_sz:
-                continue
             if r.size > fs.vol_size:
                 continue
             full = "/".join(comps + [name])
             if a.contains and a.contains.lower() not in full.lower():
                 continue
-            if excl and _match_exclude(full, excl):
+            if not flt.ok(full, r.size, r.mtime or r.best_name()[4]):
                 continue
-            if after_ts is not None or before_ts is not None:
-                mt_chk = r.mtime or (r.best_name()[4])
-                if mt_chk is None:
-                    continue
-                if after_ts is not None and mt_chk < after_ts:
-                    continue
-                if before_ts is not None and mt_chk > before_ts:
-                    continue
             if not selected(("Deleted/" if deleted else "Existing/") + full):
                 continue
             chosen.append((r, comps, name, deleted))
@@ -13746,7 +13779,7 @@ def main():
     p.add_argument("--existing-only", action="store_true")
     p.add_argument("--ext", help="only these types, e.g. jpg,docx or groups: photos,videos,music,documents,archives,email")
     p.add_argument("--contains", help="only paths containing this text, e.g. Users/Imran/Pictures")
-    p.add_argument("--exclude", help="skip paths matching comma-separated patterns, e.g. *.tmp,node_modules")
+    p.add_argument("--exclude", help="skip files and folders matching comma-separated patterns, e.g. *.tmp,node_modules")
     p.add_argument("--min-size", type=int, default=0, help="skip files smaller than this many bytes")
     p.add_argument("--max-size", type=int, default=0, help="skip files larger than this many bytes")
     p.add_argument("--after", help="only files modified on/after this date (YYYY-MM-DD or 'YYYY-MM-DD HH:MM')")
