@@ -168,7 +168,8 @@ python meetchi.py disks                     list drives
 python meetchi.py scan    SOURCE            show partitions (--deep finds lost NTFS volumes)
 python meetchi.py recover SOURCE OUTDIR     recover with names
     --ext photos,videos,documents,music,archives,email   or   --ext jpg,pdf
-    --deleted-only  --existing-only  --contains Pictures  --min-size N
+    --deleted-only  --existing-only  --contains Pictures  --min-size N  --max-size N
+    --after 2024-01-01  --before 2024-12-31  --exclude "*.tmp,node_modules"
     --list-only     write the report only
     --resume        skip files already recovered
 python meetchi.py image   SOURCE drive.img  clone a failing drive (Ctrl+C and rerun to resume)

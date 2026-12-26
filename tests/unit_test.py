@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Automated unit test suite for Meetchi (runs with stdlib unittest or pytest)."""
+import argparse
+import contextlib
 import io
 import os
 import struct
 import sys
 import tempfile
+import time
 import types
 import unittest
 import zipfile
@@ -67,6 +70,47 @@ class TestHelpers(unittest.TestCase):
             meetchi._parse_date_filter("not-a-date")
         self.assertTrue(meetchi._match_exclude("Users/a/temp.tmp", ["*.tmp", "node_modules"]))
         self.assertFalse(meetchi._match_exclude("Users/a/photo.jpg", ["*.tmp", "node_modules"]))
+        self.assertTrue(meetchi._match_exclude("a/node_modules/x/y.js", ["node_modules"]))
+
+    def _filter(self, **kw):
+        return meetchi.RecoverFilter(argparse.Namespace(**kw))
+
+    def test_recover_filter(self):
+        noon = time.mktime((2025, 6, 15, 12, 0, 0, 0, 0, -1))
+        day = 86400
+        self.assertTrue(self._filter().ok("a.jpg", 0, None))
+        f = self._filter(min_size=10, max_size=20)
+        self.assertEqual([f.info_ok(n, None) for n in (9, 10, 20, 21)], [False, True, True, False])
+        f = self._filter(after="2025-06-15", before="2025-06-15")       # both ends include the whole day
+        self.assertEqual([f.info_ok(1, noon + d) for d in (-day, 0, day)], [False, True, False])
+        self.assertFalse(f.info_ok(1, None))
+        self.assertFalse(self._filter(exclude="*.tmp, cache").ok("x/Cache/a.jpg", 1, None))
+
+    def test_filters_reach_shared_listing_and_fat(self):
+        noon = time.mktime((2025, 6, 15, 12, 0, 0, 0, 0, -1))
+        spec = [("keep.txt", 5, noon), ("skip.tmp", 5, noon), ("big.txt", 500, noon), ("old.txt", 5, noon - 9e7),
+                ("undated.txt", 5, None)]
+        a = argparse.Namespace(deleted_only=False, existing_only=False, contains=None, min_size=0, max_size=100,
+                               after="2025-01-01", before=None, exclude="*.tmp", list_only=False, resume=False)
+
+        class FakeFat:
+            def walk(self):
+                for n, z, m in spec:
+                    yield argparse.Namespace(comps=[n], size=z, mtime=m, deleted=False, first=2)
+
+            def condition(self, ff):
+                return "good"
+
+            def write_file(self, ff, f):
+                f.write(bytes(ff.size))
+
+        with tempfile.TemporaryDirectory() as td, contextlib.redirect_stdout(io.StringIO()):
+            files = [meetchi.MacFile("Existing", [n], z, m, "good", "x", lambda f, z=z: f.write(bytes(z)))
+                     for n, z, m in spec]
+            meetchi.recover_listing(None, files, td, 1, a, None)
+            meetchi.recover_fat(None, FakeFat(), td, 2, a, None)
+            for v in ("Volume1", "Volume2"):
+                self.assertEqual(os.listdir(os.path.join(td, v, "Existing")), ["keep.txt"])
 
 
 class TestSourceAndRescueMap(unittest.TestCase):
